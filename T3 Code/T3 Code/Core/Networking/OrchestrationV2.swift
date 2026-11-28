@@ -95,28 +95,60 @@ final class OrchestrationV2 {
                 launch["commandId"] = value["commandId"]
                 launch["threadId"] = threadId
                 launch["creationSource"] = "mobile"
-                launch["workspaceStrategy"] = ["type": "root"]
-                launch["initialMessage"] = ["messageId": message["messageId"] ?? UUID().uuidString,
-                                             "text": message["text"] ?? "", "attachments": message["attachments"] ?? []]
+                if launch["workspaceStrategy"] == nil {
+                    launch["workspaceStrategy"] = ["type": "root"]
+                }
+                var initialMessage: [String: Any] = [
+                    "messageId": message["messageId"] ?? UUID().uuidString,
+                    "text": message["text"] ?? "",
+                    "attachments": message["attachments"] ?? []
+                ]
+                if let context = message["context"] {
+                    initialMessage["context"] = context
+                }
+                launch["initialMessage"] = initialMessage
                 return [Operation(method: "orchestration.launchThread", payload: launch)]
             }
             var operations: [Operation] = []
             let thread = projections[threadId]?["thread"] as? [String: Any] ?? shells[threadId]
             for (field, commandType) in [("runtimeMode", "thread.runtime-mode.set"), ("interactionMode", "thread.interaction-mode.set")] {
                 if let desired = value[field] as? String, let current = thread?[field] as? String, desired != current {
-                    operations.append(Operation(method: "orchestration.dispatchCommand", payload: ["type": commandType,
-                        "commandId": UUID().uuidString, "threadId": threadId, field: desired]))
+                    operations.append(Operation(method: "orchestration.dispatchCommand", payload: [
+                        "type": commandType,
+                        "commandId": UUID().uuidString,
+                        "threadId": threadId,
+                        field: desired
+                    ]))
                 }
             }
-            var dispatch: [String: Any] = ["type": "message.dispatch", "commandId": value["commandId"] ?? UUID().uuidString,
-                "createdBy": "user", "creationSource": "mobile",
-                "threadId": threadId, "messageId": message["messageId"] ?? UUID().uuidString,
-                "text": message["text"] ?? "", "attachments": message["attachments"] ?? []]
+            var dispatch: [String: Any] = [
+                "type": "message.dispatch",
+                "commandId": value["commandId"] ?? UUID().uuidString,
+                "createdBy": "user",
+                "creationSource": "mobile",
+                "threadId": threadId,
+                "messageId": message["messageId"] ?? UUID().uuidString,
+                "text": message["text"] ?? "",
+                "attachments": message["attachments"] ?? []
+            ]
+            if let context = message["context"] { dispatch["context"] = context }
+            if let fresh = value["freshContext"] as? Bool, fresh { dispatch["freshContext"] = true }
             if let model = value["modelSelection"] { dispatch["modelSelection"] = model }
             if let source = value["sourceProposedPlan"] { dispatch["sourcePlanRef"] = source }
-            if let activeRun = activeRunId(threadId) {
-                dispatch["dispatchMode"] = ["type": "steer_active", "targetRunId": activeRun]
-            } else { dispatch["dispatchMode"] = ["type": "start_immediately"] }
+
+            let requestedFollowUp = value["followUpMode"] as? String
+            if let activeRun = activeRunId(threadId), (value["freshContext"] as? Bool) != true {
+                switch requestedFollowUp {
+                case "queue":
+                    dispatch["dispatchMode"] = ["type": "queue_after_active"]
+                case "restart":
+                    dispatch["dispatchMode"] = ["type": "restart_active", "targetRunId": activeRun]
+                default:
+                    dispatch["dispatchMode"] = ["type": "steer_active", "targetRunId": activeRun]
+                }
+            } else {
+                dispatch["dispatchMode"] = ["type": "start_immediately"]
+            }
             operations.append(Operation(method: "orchestration.dispatchCommand", payload: dispatch))
             return operations
         case "thread.turn.interrupt":
@@ -124,12 +156,19 @@ final class OrchestrationV2 {
                 value["type"] = "run.interrupt"
                 value["runId"] = run
                 value.removeValue(forKey: "turnId")
-            } else { value["type"] = "thread.stop" }
-        case "thread.session.stop": value["type"] = "thread.stop"
-        case "thread.approval.respond", "thread.user-input.respond": value["type"] = "runtime-request.respond"
+            } else {
+                value["type"] = "thread.stop"
+            }
+        case "thread.session.stop":
+            value["type"] = "thread.stop"
+        case "thread.approval.respond", "thread.user-input.respond":
+            value["type"] = "runtime-request.respond"
         case "thread.meta.update":
             value["type"] = value["modelSelection"] == nil ? "thread.metadata.update" : "thread.model-selection.set"
-        default: break
+        case "thread.unsettle", "thread.unsnooze":
+            if value["reason"] == nil { value["reason"] = "user" }
+        default:
+            break
         }
         return [Operation(method: "orchestration.dispatchCommand", payload: value)]
     }
@@ -143,17 +182,37 @@ final class OrchestrationV2 {
         return shells[threadId]?["activeRunId"] as? String
     }
 
+    func normalizeShellRecord(_ source: [String: Any]) -> [String: Any] {
+        normalizeShell(source)
+    }
+
     private func normalizeShell(_ source: [String: Any]) -> [String: Any] {
         var thread = source
         let pending = source["pendingRuntimeRequest"] as? [String: Any]
         thread["hasPendingUserInput"] = pending?["kind"] as? String == "user_input"
         thread["hasPendingApprovals"] = pending != nil && pending?["kind"] as? String != "user_input"
+        thread["hasPendingSecretRequest"] = (source["hasPendingSecretRequest"] as? Bool) ?? false
+        if let q = source["queuedRunCount"] as? Int {
+            thread["queuedCount"] = q
+        } else if let q = source["queuedMessagesCount"] as? Int {
+            thread["queuedCount"] = q
+        }
+        if let pr = source["linkedPullRequest"] as? [String: Any] {
+            thread["linkedPullRequestNumber"] = pr["number"]
+            thread["linkedPullRequestURL"] = pr["url"]
+        } else if let prs = source["pullRequests"] as? [[String: Any]], let first = prs.first {
+            thread["linkedPullRequestNumber"] = first["number"]
+            thread["linkedPullRequestURL"] = first["url"]
+        }
         if let id = source["latestRunId"] as? String {
             let fallback = source["updatedAt"] as? String ?? "1970-01-01T00:00:00Z"
-            thread["latestTurn"] = ["turnId": id, "state": state(source["status"] as? String),
+            thread["latestTurn"] = [
+                "turnId": id,
+                "state": state(source["status"] as? String),
                 "requestedAt": source["latestRunRequestedAt"] as? String ?? fallback,
                 "startedAt": source["latestRunStartedAt"] ?? NSNull(),
-                "completedAt": source["latestRunCompletedAt"] ?? NSNull()]
+                "completedAt": source["latestRunCompletedAt"] ?? NSNull()
+            ]
         }
         return thread
     }
@@ -164,69 +223,171 @@ final class OrchestrationV2 {
         let fallback = projection["updatedAt"] as? String ?? thread["updatedAt"] as? String ?? "1970-01-01T00:00:00Z"
         let runs = records(projection, "runs")
         if let run = runs.max(by: { ($0["ordinal"] as? Int ?? 0) < ($1["ordinal"] as? Int ?? 0) }) {
-            thread["latestTurn"] = ["turnId": run["id"] ?? "", "state": state(run["status"] as? String),
-                "requestedAt": run["requestedAt"] ?? fallback, "startedAt": run["startedAt"] ?? NSNull(),
-                "completedAt": run["completedAt"] ?? NSNull()]
+            thread["latestTurn"] = [
+                "turnId": run["id"] ?? "",
+                "state": state(run["status"] as? String),
+                "requestedAt": run["requestedAt"] ?? fallback,
+                "startedAt": run["startedAt"] ?? NSNull(),
+                "completedAt": run["completedAt"] ?? NSNull()
+            ]
         }
+        thread["completedTurnCount"] = runs.filter { ($0["status"] as? String) == "completed" }.count
+
         var messages = records(projection, "messages")
         let inheritedItems = records(projection, "visibleTurnItems").compactMap { $0["item"] as? [String: Any] }
         for item in inheritedItems {
             guard let type = item["type"] as? String, ["user_message", "assistant_message"].contains(type),
                   let id = item["messageId"] as? String, !messages.contains(where: { $0["id"] as? String == id }) else { continue }
-            messages.append(["id": id, "role": type == "user_message" ? "user" : "assistant", "text": item["text"] ?? "",
-                "streaming": item["streaming"] ?? false, "attachments": item["attachments"] ?? [],
-                "runId": item["runId"] ?? NSNull(), "createdAt": item["startedAt"] as? String ?? item["updatedAt"] as? String ?? fallback,
-                "updatedAt": item["updatedAt"] ?? fallback])
+            messages.append([
+                "id": id,
+                "role": type == "user_message" ? "user" : "assistant",
+                "text": item["text"] ?? "",
+                "streaming": item["streaming"] ?? false,
+                "attachments": item["attachments"] ?? [],
+                "runId": item["runId"] ?? NSNull(),
+                "createdAt": item["startedAt"] as? String ?? item["updatedAt"] as? String ?? fallback,
+                "updatedAt": item["updatedAt"] ?? fallback
+            ])
         }
         thread["messages"] = messages.map { message in
             var result = message
             result["turnId"] = message["runId"]
             return result
         }
+
+        // Queued runs
+        let queuedRuns: [[String: Any]] = runs.filter { ($0["status"] as? String) == "queued" }.map { run in
+            let runId = run["id"] as? String ?? UUID().uuidString
+            let matchingMsg = messages.first { ($0["runId"] as? String) == runId && ($0["role"] as? String) == "user" }
+            let text = (run["text"] as? String) ?? (matchingMsg?["text"] as? String) ?? "排队中的消息"
+            let attachmentsCount = (matchingMsg?["attachments"] as? [Any])?.count ?? 0
+            return [
+                "id": runId,
+                "text": text,
+                "createdAt": run["requestedAt"] ?? fallback,
+                "attachmentsCount": attachmentsCount
+            ]
+        }
+        thread["queuedRuns"] = queuedRuns
+
+        // Subagents
+        let subagents: [[String: Any]] = records(projection, "subagents").map { sub in
+            var out: [String: Any] = [
+                "id": sub["id"] ?? UUID().uuidString,
+                "title": sub["role"] ?? sub["title"] ?? sub["typeName"] ?? "子智能体",
+                "status": sub["status"] ?? "running",
+                "updatedAt": sub["updatedAt"] ?? fallback
+            ]
+            if let child = sub["childThreadId"] ?? sub["threadId"] { out["childThreadId"] = child }
+            if let model = sub["model"] { out["model"] = model }
+            if let outcome = sub["outcome"] as? [String: Any], let res = outcome["result"] as? String {
+                out["summary"] = res
+            }
+            return out
+        }
+        thread["subagents"] = subagents
+
         let sessions = records(projection, "providerSessions")
         if let session = sessions.max(by: { ($0["updatedAt"] as? String ?? "") < ($1["updatedAt"] as? String ?? "") }) {
             let status = session["status"] as? String ?? "ready"
-            thread["session"] = ["threadId": threadId, "status": status == "waiting" ? "running" : status,
-                "providerName": session["driver"] ?? NSNull(), "providerInstanceId": session["providerInstanceId"] ?? NSNull(),
-                "runtimeMode": thread["runtimeMode"] ?? "approval-required", "activeTurnId": activeRunId(threadId) as Any? ?? NSNull(),
-                "lastError": session["lastError"] ?? NSNull(), "updatedAt": session["updatedAt"] ?? fallback]
+            thread["session"] = [
+                "threadId": threadId,
+                "status": status == "waiting" ? "running" : status,
+                "providerName": session["driver"] ?? NSNull(),
+                "providerInstanceId": session["providerInstanceId"] ?? NSNull(),
+                "runtimeMode": thread["runtimeMode"] ?? "approval-required",
+                "activeTurnId": activeRunId(threadId) as Any? ?? NSNull(),
+                "lastError": session["lastError"] ?? NSNull(),
+                "updatedAt": session["updatedAt"] ?? fallback
+            ]
         }
+
         var items = records(projection, "turnItems")
         for item in inheritedItems where !items.contains(where: { $0["id"] as? String == item["id"] as? String }) { items.append(item) }
+
+        // Pending secret requests (#44810)
+        let pendingSecrets: [[String: Any]] = items.compactMap { item in
+            guard (item["type"] as? String) == "secret_request" else { return nil }
+            let status = (item["secretStatus"] as? String) ?? (item["status"] as? String) ?? "pending"
+            guard status == "pending" else { return nil }
+            var dict: [String: Any] = [
+                "turnItemId": item["id"] ?? item["turnItemId"] ?? UUID().uuidString,
+                "label": item["label"] ?? "密钥请求",
+                "reason": item["reason"] ?? "",
+                "createdAt": item["startedAt"] ?? item["updatedAt"] ?? fallback
+            ]
+            if let url = item["url"] { dict["url"] = url }
+            if let placeholder = item["placeholder"] { dict["placeholder"] = placeholder }
+            if let delivery = item["delivery"] { dict["delivery"] = delivery }
+            if let fields = item["fields"] { dict["fields"] = fields }
+            return dict
+        }
+        thread["pendingSecretRequests"] = pendingSecrets
+
         let pending = records(projection, "runtimeRequests").filter { $0["status"] as? String == "pending" }
         var activities: [[String: Any]] = []
         for request in pending {
             guard let id = request["id"] as? String else { continue }
             let item = items.first { $0["requestId"] as? String == id } ?? [:]
             let kind = request["kind"] as? String ?? "command"
-            var payload: [String: Any] = ["requestId": id, "requestKind": kind,
-                "detail": item["prompt"] ?? item["reason"] ?? item["title"] ?? "需要确认"]
+            var payload: [String: Any] = [
+                "requestId": id,
+                "requestKind": kind,
+                "detail": item["prompt"] ?? item["reason"] ?? item["title"] ?? "需要确认"
+            ]
             payload["questions"] = item["questions"] ?? []
-            activities.append(["id": "request:" + id, "kind": kind == "user_input" ? "user-input.requested" : "approval.requested",
-                "summary": kind == "user_input" ? "需要补充信息" : "需要审批", "tone": "approval",
-                "createdAt": request["createdAt"] ?? fallback, "payload": payload])
+            activities.append([
+                "id": "request:" + id,
+                "kind": kind == "user_input" ? "user-input.requested" : "approval.requested",
+                "summary": kind == "user_input" ? "需要补充信息" : "需要审批",
+                "tone": "approval",
+                "createdAt": request["createdAt"] ?? fallback,
+                "payload": payload
+            ])
         }
         for item in items {
             let type = item["type"] as? String ?? ""
-            guard ["command_execution", "file_change", "reasoning", "dynamic_tool", "provider_error"].contains(type) else { continue }
+            guard ["command_execution", "file_change", "reasoning", "dynamic_tool", "provider_error", "file_search", "web_search"].contains(type) else { continue }
             let running = isActive(item["status"] as? String)
-            let title = item["title"] as? String ?? ["command_execution": "执行命令", "file_change": "修改文件",
-                "reasoning": "思考", "dynamic_tool": "调用工具", "provider_error": "服务商错误"][type] ?? "工具活动"
+            let title = item["title"] as? String ?? [
+                "command_execution": "执行命令",
+                "file_change": "修改文件",
+                "reasoning": "思考",
+                "dynamic_tool": "调用工具",
+                "file_search": "搜索文件",
+                "web_search": "网页搜索",
+                "provider_error": "服务商错误"
+            ][type] ?? "工具活动"
             var details: [String: Any] = [:]
             if type == "command_execution" { details["command"] = item["input"] }
             if let file = item["fileName"] as? String { details["changedFiles"] = [file] }
-            let payload: [String: Any] = ["title": title, "itemType": type,
-                "detail": item["output"] ?? item["diffStr"] ?? item["text"] ?? "", "data": ["item": details]]
-            activities.append(["id": item["id"] ?? UUID().uuidString, "kind": running ? "tool.updated" : "tool.completed",
-                "summary": title, "tone": type == "reasoning" ? "thinking" : "tool",
+            else if let files = item["changedFiles"] as? [String] { details["changedFiles"] = files }
+            let payload: [String: Any] = [
+                "title": title,
+                "itemType": type,
+                "detail": item["output"] ?? item["diffStr"] ?? item["text"] ?? "",
+                "data": ["item": details]
+            ]
+            activities.append([
+                "id": item["id"] ?? UUID().uuidString,
+                "kind": running ? "tool.updated" : "tool.completed",
+                "summary": title,
+                "tone": type == "reasoning" ? "thinking" : "tool",
                 "createdAt": item["startedAt"] as? String ?? item["updatedAt"] as? String ?? fallback,
-                "turnId": item["runId"] ?? NSNull(), "payload": payload])
+                "turnId": item["runId"] ?? NSNull(),
+                "payload": payload
+            ])
         }
         thread["activities"] = activities
         thread["proposedPlans"] = records(projection, "plans").filter { $0["kind"] as? String == "proposed_plan" }.map { plan in
-            ["id": plan["id"] ?? "", "turnId": plan["runId"] ?? NSNull(), "planMarkdown": plan["markdown"] ?? "",
-             "createdAt": fallback, "updatedAt": fallback,
-             "implementedAt": plan["status"] as? String == "completed" ? fallback as Any : NSNull()]
+            [
+                "id": plan["id"] ?? "",
+                "turnId": plan["runId"] ?? NSNull(),
+                "planMarkdown": plan["markdown"] ?? "",
+                "createdAt": fallback,
+                "updatedAt": fallback,
+                "implementedAt": plan["status"] as? String == "completed" ? fallback as Any : NSNull()
+            ]
         }
         return thread
     }

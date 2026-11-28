@@ -1,5 +1,8 @@
-import SwiftUI
+import Foundation
 import PhotosUI
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
 struct NewThreadView: View {
     @Environment(AppEnvironment.self) private var env
@@ -7,21 +10,31 @@ struct NewThreadView: View {
 
     @State private var prompt: String = ""
     @State private var selectedProjectId: ProjectID?
-    @State private var selectedProviderId: ProviderInstanceID?
-    @State private var selectedModel: String = ""
+    @State private var selectedSelection: ModelSelection?
     @State private var runtimeMode: RuntimeMode = .fullAccess
     @State private var interactionMode: ProviderInteractionMode = .default
+    @State private var workspaceMode: WorkspaceLaunchMode = .root
+    @State private var availableBranches: [VcsRefItem] = []
+    @State private var selectedBaseBranch: String = ""
     @State private var isCreating = false
     @State private var errorMessage: String?
+
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var attachments: [LocalAttachment] = []
+    @State private var fileAttachments: [UploadLocalFile] = []
+    @State private var workspaceChips: [WorkspaceContextChip] = []
+    @State private var annotatingAttachment: LocalAttachment?
+    @State private var showFileImporter = false
+    @State private var showWorkspacePicker = false
     @State private var showModelPicker = false
+    @State private var showAddProjectSheet = false
+    @State private var dictation = VoiceDictationController()
     @FocusState private var promptFocused: Bool
 
     @AppStorage("accent") private var accentRaw: String = AppAccent.blue.rawValue
 
     private let maxChars = 120_000
-    private let maxAttachments = 8
+    private let maxAttachments = 10
 
     var body: some View {
         NavigationStack {
@@ -32,14 +45,13 @@ struct NewThreadView: View {
                     headerBar
                         .padding(.horizontal, T3Spacing.lg)
                         .padding(.top, T3Spacing.md)
-                        .padding(.bottom, T3Spacing.lg)
+                        .padding(.bottom, T3Spacing.md)
 
                     ScrollView {
-                        VStack(alignment: .leading, spacing: T3Spacing.xl) {
-                            projectSection
+                        VStack(alignment: .leading, spacing: T3Spacing.lg) {
+                            projectAndWorkspaceSection
                             messageSection
-                            modelSection
-                            modeSection
+                            modelAndModeSection
                             if let errorMessage {
                                 Text(errorMessage)
                                     .font(T3Typography.footnote)
@@ -58,14 +70,49 @@ struct NewThreadView: View {
             .task {
                 await env.refreshServerConfig()
                 applyInitialSelections()
+                await refreshBranches()
             }
-            .onChange(of: env.threadList.projects) { _, _ in applyInitialSelections() }
+            .onChange(of: env.threadList.projects) { _, _ in
+                applyInitialSelections()
+                Task { await refreshBranches() }
+            }
+            .onChange(of: selectedProjectId) { _, _ in
+                Task { await refreshBranches() }
+            }
             .onChange(of: env.serverConfig?.providers) { _, _ in applyInitialSelections() }
-            .onChange(of: selectedProviderId) { _, _ in
-                selectedModel = resolvedModelForSelectedProvider()
-            }
             .onChange(of: pickerItems) { _, items in
                 Task { await loadAttachments(items) }
+            }
+            .onDisappear {
+                dictation.stop()
+            }
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: [.item],
+                allowsMultipleSelection: true
+            ) { result in
+                handleImportedFiles(result)
+            }
+            .sheet(item: $annotatingAttachment) { item in
+                ImageAnnotationEditorView(originalData: item.preview, fileName: item.upload.name) { newData, newUpload in
+                    if let idx = attachments.firstIndex(where: { $0.id == item.id }) {
+                        attachments[idx] = LocalAttachment(upload: newUpload, preview: newData)
+                    }
+                }
+            }
+            .sheet(isPresented: $showWorkspacePicker) {
+                if let cwd = selectedProject?.workspaceRoot {
+                    WorkspaceContextPickerSheet(cwd: cwd, allowFolders: true) { chip in
+                        if !workspaceChips.contains(chip) {
+                            workspaceChips.append(chip)
+                        }
+                    }
+                    .environment(env)
+                }
+            }
+            .sheet(isPresented: $showAddProjectSheet) {
+                AddProjectSheet()
+                    .environment(env)
             }
         }
     }
@@ -80,9 +127,11 @@ struct NewThreadView: View {
                     .foregroundStyle(T3Color.textPrimary)
             }
             VStack(alignment: .leading, spacing: 2) {
-                T3WordmarkLabel()
-                Text("开始新的对话")
-                    .font(T3Typography.footnote)
+                Text("新建任务会话")
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundStyle(T3Color.textPrimary)
+                Text(env.activeServerDisplayName)
+                    .font(T3Typography.caption)
                     .foregroundStyle(T3Color.textTertiary)
             }
             Spacer()
@@ -98,11 +147,11 @@ struct NewThreadView: View {
                 if isCreating {
                     ProgressView().controlSize(.small).tint(.white)
                 } else {
-                    Text("创建")
+                    Text("启动")
                         .font(.system(size: 14, weight: .semibold))
                 }
             }
-            .frame(minWidth: 64, minHeight: 36)
+            .frame(minWidth: 68, minHeight: 36)
             .padding(.horizontal, T3Spacing.md)
             .background(canCreate ? AppAccent.color(for: accentRaw) : T3Color.surfaceMuted)
             .foregroundStyle(canCreate ? .white : T3Color.textTertiary)
@@ -112,227 +161,325 @@ struct NewThreadView: View {
         .disabled(!canCreate)
     }
 
-    // MARK: - Project
+    // MARK: - Project & Workspace Mode (Root vs Worktree + Branch)
 
-    @ViewBuilder
-    private var projectSection: some View {
+    private var projectAndWorkspaceSection: some View {
         VStack(alignment: .leading, spacing: T3Spacing.sm) {
-            T3Style.SectionHeader(title: "项目")
+            HStack {
+                T3Style.SectionHeader(title: "项目与工作区")
+                Spacer()
+                Button {
+                    showAddProjectSheet = true
+                } label: {
+                    Label("添加项目", systemImage: "plus")
+                        .font(T3Typography.caption.weight(.semibold))
+                        .foregroundStyle(AppAccent.color(for: accentRaw))
+                }
+                .buttonStyle(.plain)
+            }
+
             T3Style.Card(padding: T3Spacing.md) {
-                if env.threadList.projects.isEmpty {
-                    Text("桌面服务器没有可用项目。")
-                        .font(T3Typography.callout)
-                        .foregroundStyle(T3Color.textSecondary)
-                        .padding(.vertical, T3Spacing.sm)
-                } else {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(selectedProject?.title ?? "选择项目")
-                                .font(T3Typography.body)
-                                .foregroundStyle(T3Color.textPrimary)
-                            if let project = selectedProject {
-                                Text(project.workspaceRoot)
-                                    .font(T3Typography.footnote)
-                                    .foregroundStyle(T3Color.textTertiary)
-                                    .lineLimit(1)
-                            }
-                        }
-                        Spacer()
-                        Menu {
-                            ForEach(env.threadList.projects) { project in
-                                Button {
-                                    selectedProjectId = project.id
-                                } label: {
-                                    if selectedProjectId == project.id {
-                                        Label(project.title, systemImage: "checkmark")
-                                    } else {
-                                        Text(project.title)
-                                    }
+                VStack(alignment: .leading, spacing: T3Spacing.md) {
+                    if env.threadList.projects.isEmpty {
+                        Text("服务器暂无项目，请先点击右上角“添加项目”。")
+                            .font(T3Typography.callout)
+                            .foregroundStyle(T3Color.textSecondary)
+                    } else {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(selectedProject?.title ?? "选择项目")
+                                    .font(T3Typography.body.weight(.medium))
+                                    .foregroundStyle(T3Color.textPrimary)
+                                if let project = selectedProject {
+                                    Text(project.workspaceRoot)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundStyle(T3Color.textTertiary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
                                 }
                             }
-                        } label: {
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 12, weight: .semibold))
+                            Spacer()
+                            Menu {
+                                ForEach(env.threadList.projects) { project in
+                                    Button {
+                                        selectedProjectId = project.id
+                                    } label: {
+                                        if selectedProjectId == project.id {
+                                            Label(project.title, systemImage: "checkmark")
+                                        } else {
+                                            Text(project.title)
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(T3Color.textSecondary)
+                                    .frame(width: 32, height: 32)
+                                    .background(T3Color.surfaceMuted, in: Circle())
+                            }
+                        }
+
+                        Divider().overlay(T3Color.separator)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("检出策略")
+                                .font(T3Typography.caption)
+                                .foregroundStyle(T3Color.textSecondary)
+                            Picker("检出策略", selection: $workspaceMode) {
+                                ForEach(WorkspaceLaunchMode.allCases) { mode in
+                                    Text(mode.label).tag(mode)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            Text(workspaceMode.subtitle)
+                                .font(T3Typography.caption)
                                 .foregroundStyle(T3Color.textTertiary)
-                                .frame(width: 32, height: 32)
-                                .background(T3Color.surfaceMuted, in: Circle())
+                        }
+
+                        if workspaceMode == .worktree && !availableBranches.isEmpty {
+                            HStack {
+                                Label("基准分支", systemImage: "arrow.triangle.branch")
+                                    .font(T3Typography.callout)
+                                    .foregroundStyle(T3Color.textSecondary)
+                                Spacer()
+                                Menu {
+                                    ForEach(availableBranches) { ref in
+                                        Button {
+                                            selectedBaseBranch = ref.name
+                                        } label: {
+                                            if selectedBaseBranch == ref.name {
+                                                Label(ref.name, systemImage: "checkmark")
+                                            } else {
+                                                Text(ref.name)
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(selectedBaseBranch.isEmpty ? "默认分支" : selectedBaseBranch)
+                                            .font(.system(.footnote, design: .monospaced).weight(.semibold))
+                                        Image(systemName: "chevron.up.chevron.down")
+                                            .font(.system(size: 10))
+                                    }
+                                    .foregroundStyle(T3Color.textPrimary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(T3Color.surfaceMuted, in: Capsule())
+                                }
+                            }
                         }
                     }
-                    .padding(.vertical, T3Spacing.xs)
                 }
             }
         }
     }
 
-    // MARK: - Message
+    // MARK: - Message & Attachments
 
     private var messageSection: some View {
         VStack(alignment: .leading, spacing: T3Spacing.sm) {
-            T3Style.SectionHeader(title: "消息")
+            T3Style.SectionHeader(title: "任务描述与附件")
             T3Style.Card(padding: T3Spacing.md) {
                 VStack(alignment: .leading, spacing: T3Spacing.sm) {
-                    if !attachments.isEmpty {
+                    if !attachments.isEmpty || !fileAttachments.isEmpty || !workspaceChips.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: T3Spacing.sm) {
                                 ForEach(attachments) { attachment in
-                                    AttachmentChip(attachment: attachment) {
-                                        attachments.removeAll { $0.id == attachment.id }
+                                    AttachmentChip(
+                                        attachment: attachment,
+                                        onTapAnnotate: { annotatingAttachment = attachment },
+                                        onRemove: { attachments.removeAll { $0.id == attachment.id } }
+                                    )
+                                }
+                                ForEach(fileAttachments) { file in
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "doc.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(T3Color.primary)
+                                        Text(file.name)
+                                            .font(T3Typography.caption)
+                                            .lineLimit(1)
+                                        Button {
+                                            fileAttachments.removeAll { $0.id == file.id }
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(.caption)
+                                                .foregroundStyle(T3Color.textTertiary)
+                                        }
+                                        .buttonStyle(.plain)
                                     }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(T3Color.surfaceMuted, in: Capsule())
+                                }
+                                ForEach(workspaceChips) { chip in
+                                    HStack(spacing: 6) {
+                                        Image(systemName: chip.kind == .directory ? "folder.fill" : "at")
+                                            .font(.caption)
+                                            .foregroundStyle(AppAccent.color(for: accentRaw))
+                                        Text(chip.path)
+                                            .font(.system(.caption, design: .monospaced))
+                                            .lineLimit(1)
+                                        Button {
+                                            workspaceChips.removeAll { $0.id == chip.id }
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(.caption)
+                                                .foregroundStyle(T3Color.textTertiary)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(AppAccent.color(for: accentRaw).opacity(0.12), in: Capsule())
                                 }
                             }
                         }
                     }
-                    VStack(alignment: .leading, spacing: T3Spacing.xs) {
-                        ZStack(alignment: .topLeading) {
-                            if prompt.isEmpty {
-                                Text("向 T3 Code 提问…")
-                                    .foregroundStyle(T3Color.textTertiary)
-                                    .font(T3Typography.body)
-                                    .padding(.top, 8)
-                                    .padding(.leading, 5)
-                                    .allowsHitTesting(false)
-                            }
-                            TextEditor(text: $prompt)
-                                .focused($promptFocused)
-                                .frame(minHeight: 120, maxHeight: 220)
-                                .scrollContentBackground(.hidden)
+
+                    ZStack(alignment: .topLeading) {
+                        if prompt.isEmpty {
+                            Text("输入任务说明（点按已添加的图片可涂鸦标注）…")
+                                .foregroundStyle(T3Color.textTertiary)
                                 .font(T3Typography.body)
+                                .padding(.top, 8)
+                                .padding(.leading, 5)
+                                .allowsHitTesting(false)
                         }
-                        HStack {
-                            PhotosPicker(selection: $pickerItems,
-                                         maxSelectionCount: maxAttachments,
-                                         matching: .images) {
-                                Label("照片", systemImage: "paperclip")
+                        TextEditor(text: $prompt)
+                            .focused($promptFocused)
+                            .frame(minHeight: 120, maxHeight: 220)
+                            .scrollContentBackground(.hidden)
+                            .font(T3Typography.body)
+                    }
+
+                    HStack(spacing: T3Spacing.md) {
+                        PhotosPicker(selection: $pickerItems,
+                                     maxSelectionCount: maxAttachments,
+                                     matching: .images) {
+                            Label("相册", systemImage: "photo")
+                                .font(T3Typography.footnote)
+                                .foregroundStyle(T3Color.textSecondary)
+                        }
+
+                        Button {
+                            showFileImporter = true
+                        } label: {
+                            Label("文件", systemImage: "paperclip")
+                                .font(T3Typography.footnote)
+                                .foregroundStyle(T3Color.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+
+                        if selectedProject != nil {
+                            Button {
+                                showWorkspacePicker = true
+                            } label: {
+                                Label("引用目录/文件", systemImage: "folder.badge.plus")
                                     .font(T3Typography.footnote)
-                                    .foregroundStyle(attachments.count >= maxAttachments
-                                                     ? T3Color.textTertiary
-                                                     : T3Color.textSecondary)
+                                    .foregroundStyle(T3Color.textSecondary)
                             }
-                            .disabled(attachments.count >= maxAttachments)
-
-                            Spacer()
-                            Text("\(prompt.count) / \(maxChars)")
-                                .font(T3Typography.caption)
-                                .foregroundStyle(prompt.count > maxChars ? T3Color.danger : T3Color.textTertiary)
-                                .monospacedDigit()
+                            .buttonStyle(.plain)
                         }
+
+                        Button {
+                            let prefix = prompt
+                            dictation.toggle { transcript in
+                                prompt = prefix.isEmpty ? transcript : "\(prefix) \(transcript)"
+                            }
+                        } label: {
+                            Image(systemName: dictation.isRecording ? "waveform.circle.fill" : "mic")
+                                .font(.system(size: 16))
+                                .foregroundStyle(dictation.isRecording ? T3Color.danger : T3Color.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+                        Text("\(prompt.count)")
+                            .font(T3Typography.caption)
+                            .foregroundStyle(prompt.count > maxChars ? T3Color.danger : T3Color.textTertiary)
+                            .monospacedDigit()
                     }
                 }
             }
         }
     }
 
-    // MARK: - Model
+    // MARK: - Model & Mode
 
-    private var modelSection: some View {
+    private var modelAndModeSection: some View {
         VStack(alignment: .leading, spacing: T3Spacing.sm) {
-            T3Style.SectionHeader(title: "模型")
+            T3Style.SectionHeader(title: "模型与权限")
             T3Style.Card(padding: T3Spacing.md) {
-                if usableProviders.isEmpty {
-                    Text(providerEmptyMessage)
-                        .font(T3Typography.callout)
-                        .foregroundStyle(T3Color.textSecondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.vertical, T3Spacing.sm)
-                } else {
-                    Button {
-                        showModelPicker = true
-                    } label: {
-                        HStack {
-                            Text("模型")
-                                .font(T3Typography.body)
-                                .foregroundStyle(T3Color.textPrimary)
-                            Spacer()
-                            HStack(spacing: T3Spacing.xs) {
-                                if let driver = selectedProvider?.driver {
-                                    ProviderIcon(driver: driver, size: 12)
-                                }
-                                Text(newThreadModelSummary)
-                                    .font(T3Typography.callout)
-                                    .foregroundStyle(T3Color.textPrimary)
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.trailing)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(T3Color.textTertiary)
-                            }
-                            .padding(.horizontal, T3Spacing.md)
-                            .padding(.vertical, 6)
-                            .background(T3Color.surfaceMuted, in: Capsule())
-                            .overlay(Capsule().stroke(T3Color.separator, lineWidth: 0.5))
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .frame(minHeight: 44)
-                    .padding(.horizontal, T3Spacing.xs)
-                    .sheet(isPresented: $showModelPicker) {
-                        ModelPickerSheet(
-                            providers: env.serverConfig?.providers ?? [],
-                            currentSelection: ModelSelection(
-                                instanceId: selectedProviderId ?? ProviderInstanceID(rawValue: ""),
-                                model: selectedModel
-                            ),
-                            accentColor: AppAccent.color(for: accentRaw),
-                            onSelect: { provider, slug in
-                                selectedProviderId = provider.instanceId
-                                selectedModel = slug
-                            }
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    private var newThreadModelSummary: String {
-        guard let provider = selectedProvider, !selectedModel.isEmpty else {
-            return "选择模型"
-        }
-        let name = provider.modelLabel(selectedModel)
-        let brand = provider.brandDisplayName
-        if let upstream = provider.upstreamVendorLabel(forModelSlug: selectedModel) {
-            return "\(name) · \(brand) · \(upstream)"
-        }
-        return "\(name) · \(brand) · \(provider.label)"
-    }
-
-    private func isCatalogEntrySelected(_ entry: ModelCatalogEntry) -> Bool {
-        selectedProviderId == entry.provider.instanceId && selectedModel == entry.model.slug
-    }
-
-    // MARK: - Mode
-
-    private var modeSection: some View {
-        VStack(alignment: .leading, spacing: T3Spacing.sm) {
-            T3Style.SectionHeader(title: "模式")
-            T3Style.Card {
-                VStack(alignment: .leading, spacing: T3Spacing.lg) {
-                    VStack(alignment: .leading, spacing: T3Spacing.sm) {
-                        Text("会话模式")
+                VStack(alignment: .leading, spacing: T3Spacing.md) {
+                    if usableProviders.isEmpty {
+                        Text(providerEmptyMessage)
                             .font(T3Typography.callout)
                             .foregroundStyle(T3Color.textSecondary)
-                        Picker("会话模式", selection: $interactionMode) {
-                            Text("执行").tag(ProviderInteractionMode.default)
-                            Text("规划").tag(ProviderInteractionMode.plan)
+                    } else {
+                        Button {
+                            showModelPicker = true
+                        } label: {
+                            HStack {
+                                Text("模型与思考参数")
+                                    .font(T3Typography.body)
+                                    .foregroundStyle(T3Color.textPrimary)
+                                Spacer()
+                                HStack(spacing: T3Spacing.xs) {
+                                    if let driver = selectedProvider?.driver {
+                                        ProviderIcon(driver: driver, size: 12)
+                                    }
+                                    Text(newThreadModelSummary)
+                                        .font(T3Typography.callout)
+                                        .foregroundStyle(T3Color.textPrimary)
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(T3Color.textTertiary)
+                                }
+                                .padding(.horizontal, T3Spacing.md)
+                                .padding(.vertical, 6)
+                                .background(T3Color.surfaceMuted, in: Capsule())
+                            }
                         }
-                        .pickerStyle(.segmented)
-                        .disabled(selectedProvider?.showInteractionModeToggle == false)
+                        .buttonStyle(.plain)
+                        .sheet(isPresented: $showModelPicker) {
+                            ModelPickerSheet(
+                                providers: env.serverConfig?.providers ?? [],
+                                currentSelection: selectedSelection,
+                                accentColor: AppAccent.color(for: accentRaw),
+                                currentInteractionMode: interactionMode,
+                                currentRuntimeMode: runtimeMode,
+                                onUpdateInteractionMode: { interactionMode = $0 },
+                                onUpdateRuntimeMode: { runtimeMode = $0 },
+                                onSelectSelection: { _, sel in selectedSelection = sel },
+                                onSelect: { provider, slug in
+                                    selectedSelection = ModelSelection(
+                                        instanceId: provider.instanceId,
+                                        model: slug,
+                                        options: selectedSelection?.options
+                                    )
+                                }
+                            )
+                        }
                     }
 
                     Divider().overlay(T3Color.separator)
 
-                    VStack(alignment: .leading, spacing: T3Spacing.sm) {
-                        Text("权限")
-                            .font(T3Typography.callout)
-                            .foregroundStyle(T3Color.textSecondary)
-                        Picker("权限", selection: $runtimeMode) {
-                            Text("逐项审批").tag(RuntimeMode.approvalRequired)
-                            Text("自动编辑").tag(RuntimeMode.autoAcceptEdits)
-                            Text("自动").tag(RuntimeMode.automatic)
-                            Text("完全访问").tag(RuntimeMode.fullAccess)
+                    Picker("会话模式", selection: $interactionMode) {
+                        ForEach(ProviderInteractionMode.allCases) { mode in
+                            Text(mode.shortLabel).tag(mode)
                         }
-                        .pickerStyle(.segmented)
                     }
+                    .pickerStyle(.segmented)
+
+                    Picker("权限", selection: $runtimeMode) {
+                        ForEach(RuntimeMode.allCases) { mode in
+                            Text(mode.shortLabel).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
                 }
             }
         }
@@ -352,43 +499,65 @@ struct NewThreadView: View {
     }
 
     private var selectedProvider: ServerProvider? {
-        guard let selectedProviderId else { return usableProviders.first }
-        return usableProviders.first { $0.instanceId == selectedProviderId }
+        guard let inst = selectedSelection?.instanceId else { return usableProviders.first }
+        return usableProviders.first { $0.instanceId == inst } ?? usableProviders.first
+    }
+
+    private var newThreadModelSummary: String {
+        guard let sel = selectedSelection, let prov = selectedProvider else { return "选择模型" }
+        return "\(prov.modelLabel(sel.model)) · \(prov.brandDisplayName)"
     }
 
     private var providerEmptyMessage: String {
-        if let error = env.serverConfigError {
-            return error
-        }
-        return env.serverConfig == nil
-            ? "正在加载服务商…"
-            : "没有已安装并完成认证的可用服务商。"
+        if let error = env.serverConfigError { return error }
+        return env.serverConfig == nil ? "正在加载服务商…" : "没有已安装并完成认证的可用服务商。"
     }
 
     private var canCreate: Bool {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         return !isCreating
             && selectedProject != nil
-            && selectedProvider != nil
-            && !selectedModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && (!trimmed.isEmpty || !attachments.isEmpty)
+            && selectedSelection != nil
+            && (!trimmed.isEmpty || !attachments.isEmpty || !fileAttachments.isEmpty || !workspaceChips.isEmpty)
             && prompt.count <= maxChars
     }
 
     private func applyInitialSelections() {
-        if selectedProjectId == nil {
+        if let seedPrompt = env.initialNewThreadDraftPrompt {
+            if prompt.isEmpty { prompt = seedPrompt }
+            env.initialNewThreadDraftPrompt = nil
+        }
+        if let seedProject = env.initialNewThreadProjectId {
+            selectedProjectId = seedProject
+            env.initialNewThreadProjectId = nil
+        } else if selectedProjectId == nil {
             selectedProjectId = env.threadList.projects.first?.id
         }
-        if selectedProviderId == nil {
-            selectedProviderId = usableProviders.first?.instanceId
+        if let proj = selectedProject, let defMode = proj.defaultThreadEnvMode {
+            workspaceMode = (defMode == "worktree") ? .worktree : .root
         }
-        if selectedModel.isEmpty {
-            selectedModel = resolvedModelForSelectedProvider()
+        if selectedSelection == nil {
+            if let defSel = selectedProject?.defaultModelSelection {
+                selectedSelection = defSel
+            } else if let firstProv = usableProviders.first {
+                selectedSelection = ModelSelection(instanceId: firstProv.instanceId, model: firstProv.defaultModel)
+            }
         }
     }
 
-    private func resolvedModelForSelectedProvider() -> String {
-        selectedProvider?.defaultModel ?? ""
+    private func refreshBranches() async {
+        guard let client = env.client, let cwd = selectedProject?.workspaceRoot else { return }
+        if let refs = try? await client.listVcsRefs(cwd: cwd, limit: 80) {
+            await MainActor.run {
+                availableBranches = refs
+                if selectedBaseBranch.isEmpty {
+                    selectedBaseBranch = refs.first(where: \.isDefault)?.name
+                        ?? refs.first(where: \.isCurrent)?.name
+                        ?? refs.first?.name
+                        ?? ""
+                }
+            }
+        }
     }
 
     private func loadAttachments(_ items: [PhotosPickerItem]) async {
@@ -410,17 +579,27 @@ struct NewThreadView: View {
         }
     }
 
+    private func handleImportedFiles(_ result: Result<[URL], Error>) {
+        guard case .success(let urls) = result else { return }
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            guard let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= 50 * 1024 * 1024 else { continue }
+            let ext = url.pathExtension
+            let mime = UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
+            fileAttachments.append(UploadLocalFile(name: url.lastPathComponent, mimeType: mime, data: data))
+        }
+    }
+
     private func createThread() async {
         guard let client = env.client,
               let project = selectedProject,
-              let provider = selectedProvider else { return }
+              let selection = selectedSelection else { return }
 
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        let uploads = attachments.map { $0.upload }
-        let selection = project.defaultModelSelection?.instanceId == provider.instanceId
-            && project.defaultModelSelection?.model == selectedModel
-            ? project.defaultModelSelection!
-            : ModelSelection(instanceId: provider.instanceId, model: selectedModel)
+        let uploads = attachments.map(\.upload)
+        let files = fileAttachments
+        let chips = workspaceChips
 
         await MainActor.run {
             isCreating = true
@@ -429,18 +608,30 @@ struct NewThreadView: View {
         defer { Task { @MainActor in isCreating = false } }
 
         do {
-            _ = try await client.createThreadAndStart(
+            let newThreadId = try await client.createThreadAndStart(
                 project: project,
                 text: text,
                 attachments: uploads,
+                fileAttachments: files,
+                workspaceContext: chips,
+                workspaceMode: workspaceMode,
+                baseBranch: workspaceMode == .worktree ? selectedBaseBranch : nil,
                 modelSelection: selection,
                 runtimeMode: runtimeMode,
                 interactionMode: interactionMode
             )
             await MainActor.run {
                 attachments = []
+                fileAttachments = []
+                workspaceChips = []
                 pickerItems = []
                 dismiss()
+                Task {
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    await MainActor.run {
+                        env.navigateToThreadID(newThreadId)
+                    }
+                }
             }
         } catch {
             await MainActor.run { errorMessage = ChineseLocalization.errorDescription(error) }

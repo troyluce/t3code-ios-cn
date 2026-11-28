@@ -1,8 +1,13 @@
+import Foundation
 import SwiftUI
+import UIKit
 
 struct MessageTimelineView: View {
+    @Environment(AppEnvironment.self) private var env
     @Bindable var store: ThreadStore
     let threadShell: ThreadShell
+    var onOpenFileReference: ((String, Int?) -> Void)? = nil
+
     @AppStorage("transcriptDensity") private var transcriptDensityRaw: String = TranscriptDensity.comfortable.rawValue
     @AppStorage("accent") private var accentRaw: String = AppAccent.blue.rawValue
 
@@ -11,12 +16,11 @@ struct MessageTimelineView: View {
     @State private var hasNewWhileScrolledUp: Bool = false
 
     private let bottomAnchor = "BOTTOM"
-    private let stickyThreshold: CGFloat = 120
 
     var body: some View {
         ScrollViewReader { proxy in
             GeometryReader { viewport in
-                ZStack(alignment: .bottomTrailing) {
+                ZStack(alignment: .bottom) {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: messageSpacing) {
                             if rows.isEmpty {
@@ -29,17 +33,18 @@ struct MessageTimelineView: View {
                             Color.clear
                                 .frame(height: 1)
                                 .id(bottomAnchor)
+                                .background(
+                                    GeometryReader { anchorGeo in
+                                        Color.clear.preference(
+                                            key: BottomAnchorMaxYKey.self,
+                                            value: anchorGeo.frame(in: .named("messageTimeline")).maxY
+                                        )
+                                    }
+                                )
                         }
                         .padding(.horizontal, horizontalPadding)
-                        .padding(.top, T3Spacing.lg)
-                        .padding(.bottom, T3Spacing.xxl)
-                        .onGeometryChange(for: Bool.self) { geometry in
-                            geometry.frame(in: .named("messageTimeline")).maxY
-                                - viewport.size.height <= stickyThreshold
-                        } action: { near in
-                            isNearBottom = near
-                            if near { hasNewWhileScrolledUp = false }
-                        }
+                        .padding(.top, T3Spacing.md)
+                        .padding(.bottom, T3Spacing.xxl + 16)
                     }
                     .background(T3Color.surfaceGrouped)
                     .contentShape(Rectangle())
@@ -48,6 +53,13 @@ struct MessageTimelineView: View {
                         UIApplication.dismissKeyboard()
                     }
                     .coordinateSpace(name: "messageTimeline")
+                    .onPreferenceChange(BottomAnchorMaxYKey.self) { maxY in
+                        let near = (maxY - viewport.size.height) <= 140
+                        if near != isNearBottom {
+                            isNearBottom = near
+                            if near { hasNewWhileScrolledUp = false }
+                        }
+                    }
                     .onChange(of: rows.count) { _, _ in
                         handleStreamUpdate(proxy: proxy, animated: true)
                     }
@@ -68,12 +80,30 @@ struct MessageTimelineView: View {
                         }
                     }
 
-                    if !isNearBottom && !rows.isEmpty {
-                        jumpToLatestButton(proxy: proxy)
-                            .padding(.trailing, T3Spacing.lg)
-                            .padding(.bottom, T3Spacing.md)
-                            .transition(.scale.combined(with: .opacity))
+                    HStack {
+                        // Floating Reconnecting / Working Pill (#25471)
+                        if env.connectionStatus == .reconnecting {
+                            floatingStatusPill(
+                                text: "连接已断开 · 正在重连服务器…",
+                                tint: T3Color.warning,
+                                isSpinning: true
+                            )
+                        } else if store.isTurnRunning {
+                            floatingStatusPill(
+                                text: store.activeActivityTitle ?? "正在思考与执行…",
+                                tint: accentColor,
+                                isSpinning: true
+                            )
+                        }
+
+                        Spacer(minLength: 8)
+
+                        if !isNearBottom && !rows.isEmpty {
+                            jumpToLatestButton(proxy: proxy)
+                        }
                     }
+                    .padding(.horizontal, T3Spacing.lg)
+                    .padding(.bottom, T3Spacing.sm)
                 }
                 .animation(.spring(response: 0.32, dampingFraction: 0.85), value: isNearBottom)
                 .animation(.easeInOut(duration: 0.2), value: hasNewWhileScrolledUp)
@@ -81,23 +111,47 @@ struct MessageTimelineView: View {
         }
     }
 
+    private func floatingStatusPill(text: String, tint: Color, isSpinning: Bool) -> some View {
+        HStack(spacing: 6) {
+            if isSpinning {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(tint)
+            }
+            Text(text)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(T3Color.textPrimary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(
+            Capsule().fill(T3Color.surfaceElevated.opacity(0.95))
+        )
+        .overlay(
+            Capsule().stroke(tint.opacity(0.35), lineWidth: 0.7)
+        )
+        .shadow(color: .black.opacity(0.14), radius: 6, y: 2)
+    }
+
     @ViewBuilder
     private func rowView(_ row: TimelineRow) -> some View {
         switch row {
         case .message(let message):
-            MessageBubble(role: message.role,
-                          text: message.text,
-                          attachments: message.attachments,
-                          isStreaming: message.streaming,
-                          timestamp: message.createdAt)
-                .id(row.id)
+            MessageBubble(
+                role: message.role,
+                text: message.text,
+                attachments: message.attachments,
+                isStreaming: message.streaming,
+                timestamp: message.createdAt,
+                onOpenFileReference: onOpenFileReference
+            )
+            .id(row.id)
         case .activity(let activity):
             ActivityRow(activity: activity)
                 .id(row.id)
         }
     }
-
-    // MARK: - Timeline rows
 
     private enum TimelineRow: Identifiable {
         case message(Message)
@@ -118,8 +172,6 @@ struct MessageTimelineView: View {
         }
 
         var sortRank: Int {
-            // When timestamps tie, render messages after the activities that
-            // led to them so the chip flow visually leads into the bubble.
             switch self {
             case .activity: return 0
             case .message: return 1
@@ -138,14 +190,10 @@ struct MessageTimelineView: View {
         }
     }
 
-    /// A coarse signature that changes when activities arrive or transition
-    /// from in-progress to complete, so we can re-trigger sticky scroll.
     private var latestActivitySignature: String {
         guard let last = store.activities.last else { return "" }
         return last.id + ":" + last.kind
     }
-
-    // MARK: - Scroll behavior
 
     private func handleStreamUpdate(proxy: ScrollViewProxy, animated: Bool) {
         if isNearBottom {
@@ -163,38 +211,30 @@ struct MessageTimelineView: View {
 
     private func jumpToLatestButton(proxy: ScrollViewProxy) -> some View {
         let isStreaming = store.messages.last?.streaming == true
-        let label = hasNewWhileScrolledUp || isStreaming ? "新消息" : "回到最新消息"
+        let label = hasNewWhileScrolledUp || isStreaming ? "新消息" : "底部"
         return Button {
             hasNewWhileScrolledUp = false
             withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
                 proxy.scrollTo(bottomAnchor, anchor: .bottom)
             }
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Image(systemName: hasNewWhileScrolledUp || isStreaming
                       ? "arrow.down.circle.fill" : "arrow.down")
                     .font(.system(size: 13, weight: .semibold))
                 Text(label)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 12, weight: .semibold))
             }
             .foregroundStyle(accentColor)
-            .padding(.horizontal, T3Spacing.md)
-            .padding(.vertical, 8)
-            .background(
-                RoundedRectangle(cornerRadius: T3Radius.md, style: .continuous)
-                    .fill(T3Color.surfaceElevated)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: T3Radius.md, style: .continuous)
-                    .stroke(T3Color.separator, lineWidth: 0.5)
-            )
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Capsule().fill(T3Color.surfaceElevated))
+            .overlay(Capsule().stroke(T3Color.separator, lineWidth: 0.6))
             .shadow(color: .black.opacity(0.18), radius: 8, y: 2)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
     }
-
-    // MARK: - Layout
 
     private var density: TranscriptDensity {
         TranscriptDensity(rawValue: transcriptDensityRaw) ?? .comfortable
@@ -228,11 +268,18 @@ struct MessageTimelineView: View {
                 Text("就绪")
                     .font(T3Typography.headline)
                     .foregroundStyle(T3Color.textPrimary)
-                Text("发送消息，继续此会话。")
+                Text("发送消息，开始或继续此编码会话。")
                     .font(T3Typography.callout)
                     .foregroundStyle(T3Color.textSecondary)
             }
         }
         .frame(maxWidth: .infinity)
+    }
+}
+
+private struct BottomAnchorMaxYKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
     }
 }

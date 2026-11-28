@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import SwiftUI
 
 struct SavedServerProfile: Codable, Identifiable, Equatable {
@@ -23,8 +24,17 @@ final class AppEnvironment {
     var activeProfileID: SavedServerProfile.ID?
     var serverConfig: ServerRuntimeConfig?
     var serverConfigError: String?
+    var hostPressure: HostPressureModel?
+    var hostResources: HostResourcesModel?
+    var activeWorkspaceTab: WorkspaceTabItem = .threads
+    var threadNavigationPath: [ThreadShell] = []
+    var showNewThreadSheet: Bool = false
+    var initialNewThreadDraftPrompt: String?
+    var initialNewThreadProjectId: ProjectID?
+
     private(set) var connection: T3Connection?
     private(set) var client: T3Client?
+    private var configSubscription: StreamSubscription?
     private var statusTask: Task<Void, Never>?
     private let profilesDefaultsKey = "savedServerProfiles"
     private let activeProfileDefaultsKey = "activeServerProfileID"
@@ -36,6 +46,34 @@ final class AppEnvironment {
         self.savedProfiles = bootstrap.savedProfiles
         self.activeProfileID = bootstrap.activeProfileID
         self.sessionState = bootstrap.sessionState
+    }
+
+    var activeServerDisplayName: String {
+        if let id = activeProfileID,
+           let profile = savedProfiles.first(where: { $0.id == id }) {
+            return profile.name
+        }
+        if case .configured(let url) = sessionState {
+            return url.host ?? url.absoluteString
+        }
+        return "T3 Code"
+    }
+
+    func navigateToThread(_ thread: ThreadShell) {
+        activeWorkspaceTab = .threads
+        threadNavigationPath = [thread]
+    }
+
+    func navigateToThreadID(_ threadId: ThreadID) {
+        if let match = threadList.threads.first(where: { $0.id == threadId }) {
+            navigateToThread(match)
+        }
+    }
+
+    func openNewThread(prompt: String? = nil, projectId: ProjectID? = nil) {
+        initialNewThreadDraftPrompt = prompt
+        initialNewThreadProjectId = projectId
+        showNewThreadSheet = true
     }
 
     func configure(serverURL: URL, bearerToken: String, name: String? = nil) async {
@@ -67,6 +105,7 @@ final class AppEnvironment {
               let token = KeychainStore.read(account: tokenAccount(for: id)) else {
             return
         }
+        threadNavigationPath = []
         activeProfileID = id
         UserDefaults.standard.set(id, forKey: activeProfileDefaultsKey)
         markProfileUsed(id)
@@ -91,12 +130,17 @@ final class AppEnvironment {
 
         guard wasActive else { return }
 
+        if let sub = configSubscription { await sub.cancel() }
+        configSubscription = nil
         if let client { await client.stop() }
         client = nil
         connection = nil
         threadList = ThreadListStore()
+        threadNavigationPath = []
         serverConfig = nil
         serverConfigError = nil
+        hostPressure = nil
+        hostResources = nil
         connectionStatus = .offline
 
         if let next = savedProfiles.sorted(by: { $0.lastUsedAt > $1.lastUsedAt }).first {
@@ -116,9 +160,12 @@ final class AppEnvironment {
     func signOut() async {
         statusTask?.cancel()
         statusTask = nil
+        if let sub = configSubscription { await sub.cancel() }
+        configSubscription = nil
         if let client { await client.stop() }
         client = nil
         connection = nil
+        threadNavigationPath = []
         if let activeProfileID {
             KeychainStore.delete(account: tokenAccount(for: activeProfileID))
             savedProfiles.removeAll { $0.id == activeProfileID }
@@ -136,10 +183,14 @@ final class AppEnvironment {
         connectionStatus = .offline
         serverConfig = nil
         serverConfigError = nil
+        hostPressure = nil
+        hostResources = nil
         threadList = ThreadListStore()
     }
 
     private func startClient(serverURL: URL, bearerToken: String) async {
+        if let sub = configSubscription { await sub.cancel() }
+        configSubscription = nil
         if let existing = client {
             await existing.stop()
         }
@@ -165,9 +216,10 @@ final class AppEnvironment {
         await cli.addStatusListener { status in
             Task { @MainActor in
                 switch status {
-                case .offline:    env.connectionStatus = .offline
-                case .connecting: env.connectionStatus = .connecting
-                case .connected:  env.connectionStatus = .connected
+                case .offline:      env.connectionStatus = .offline
+                case .connecting:   env.connectionStatus = .connecting
+                case .reconnecting: env.connectionStatus = .reconnecting
+                case .connected:    env.connectionStatus = .connected
                 case .error(let message): env.connectionStatus = .error(message)
                 }
             }
@@ -179,7 +231,23 @@ final class AppEnvironment {
                 markProfileUsed(activeProfileID)
             }
             await refreshServerConfig()
+            await refreshHostResources()
             await threadList.start(client: cli)
+            configSubscription = try? await cli.subscribeServerConfigStream(
+                onConfig: { cfg in
+                    Task { @MainActor in
+                        env.serverConfig = cfg
+                        if let hp = cfg.hostPressure {
+                            env.hostPressure = hp.asModel
+                        }
+                    }
+                },
+                onPressure: { hp in
+                    Task { @MainActor in
+                        env.hostPressure = hp
+                    }
+                }
+            )
         }
     }
 
@@ -189,11 +257,23 @@ final class AppEnvironment {
             let config = try await client.getServerConfig()
             await MainActor.run {
                 self.serverConfig = config
+                if let hp = config.hostPressure {
+                    self.hostPressure = hp.asModel
+                }
                 self.serverConfigError = nil
             }
         } catch {
             await MainActor.run {
                 self.serverConfigError = ChineseLocalization.errorDescription(error)
+            }
+        }
+    }
+
+    func refreshHostResources() async {
+        guard let client else { return }
+        if let res = try? await client.getHostResources() {
+            await MainActor.run {
+                self.hostResources = res
             }
         }
     }
@@ -233,44 +313,12 @@ final class AppEnvironment {
         persistProfiles()
     }
 
-    private func loadProfiles() {
-        let defaults = UserDefaults.standard
-        if let data = defaults.data(forKey: profilesDefaultsKey),
-           let decoded = try? JSONDecoder().decode([SavedServerProfile].self, from: data) {
-            savedProfiles = decoded
-        }
-        activeProfileID = defaults.string(forKey: activeProfileDefaultsKey)
-    }
-
     private func persistProfiles() {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         if let data = try? encoder.encode(savedProfiles) {
             UserDefaults.standard.set(data, forKey: profilesDefaultsKey)
         }
-    }
-
-    private func migrateLegacySessionIfNeeded() {
-        guard savedProfiles.isEmpty,
-              let rawURL = KeychainStore.read(.serverURL),
-              let url = URL(string: rawURL),
-              let token = KeychainStore.read(.bearerToken) else {
-            return
-        }
-        let profile = SavedServerProfile(
-            id: UUID().uuidString,
-            name: url.host ?? url.absoluteString,
-            serverURL: url,
-            createdAt: Date(),
-            lastUsedAt: Date()
-        )
-        savedProfiles = [profile]
-        activeProfileID = profile.id
-        KeychainStore.save(token, account: tokenAccount(for: profile.id))
-        KeychainStore.delete(.bearerToken)
-        KeychainStore.delete(.serverURL)
-        UserDefaults.standard.set(profile.id, forKey: activeProfileDefaultsKey)
-        persistProfiles()
     }
 
     private static func bootstrapState() -> (savedProfiles: [SavedServerProfile], activeProfileID: SavedServerProfile.ID?, sessionState: SessionState) {

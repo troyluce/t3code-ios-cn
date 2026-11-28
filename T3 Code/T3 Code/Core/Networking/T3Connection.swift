@@ -1,8 +1,12 @@
 import Foundation
 
 actor T3Connection {
-    enum ConnectionStatus: Equatable {
-        case offline, connecting, connected, error(String)
+    enum ConnectionStatus: Equatable, Sendable {
+        case offline
+        case connecting
+        case reconnecting
+        case connected
+        case error(String)
     }
 
     struct Config: Sendable {
@@ -22,7 +26,9 @@ actor T3Connection {
     private var receiveTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var shouldAutoReconnect: Bool = false
+    private var hasEverConnected: Bool = false
     private var reconnectAttempt: Int = 0
+    private var lastInboundTime: Date = Date()
     private let maximumWebSocketMessageSize = 64 * 1024 * 1024
     private let maxReconnectDelaySeconds: Double = 30
     private let baseReconnectDelaySeconds: Double = 1
@@ -35,6 +41,10 @@ actor T3Connection {
         let socketDelegate = WebSocketSessionDelegate()
         self.socketDelegate = socketDelegate
         self.session = URLSession(configuration: cfg, delegate: socketDelegate, delegateQueue: nil)
+    }
+
+    func currentConfig() -> Config {
+        config
     }
 
     func updateConfig(_ newConfig: Config) {
@@ -70,6 +80,7 @@ actor T3Connection {
 
     func disconnect() {
         shouldAutoReconnect = false
+        hasEverConnected = false
         reconnectTask?.cancel()
         reconnectTask = nil
         teardownConnection(yieldOffline: true)
@@ -77,7 +88,7 @@ actor T3Connection {
 
     private func connectInternal() async -> Bool {
         teardownConnection(yieldOffline: false)
-        statusContinuation?.yield(.connecting)
+        statusContinuation?.yield(hasEverConnected ? .reconnecting : .connecting)
 
         let wsURL: URL
         do {
@@ -89,8 +100,11 @@ actor T3Connection {
                 )
                 authorization = issued
             }
-            wsURL = try PairingFlow.webSocketURL(serverURL: config.serverURL, authorization: authorization,
-                                                protocolVersion: config.orchestrationProtocolVersion)
+            wsURL = try PairingFlow.webSocketURL(
+                serverURL: config.serverURL,
+                authorization: authorization,
+                protocolVersion: config.orchestrationProtocolVersion
+            )
         } catch {
             statusContinuation?.yield(.error(formatConnectionError(error)))
             scheduleReconnect()
@@ -122,11 +136,13 @@ actor T3Connection {
         }
 
         reconnectAttempt = 0
+        hasEverConnected = true
+        lastInboundTime = Date()
         receiveTask = Task { [weak self] in
             await self?.receiveLoop()
         }
         heartbeatTask = Task { [weak self] in
-            await self?.heartbeatLoop()
+            await self?.heartbeatLoop(for: task)
         }
 
         statusContinuation?.yield(.connected)
@@ -188,6 +204,7 @@ actor T3Connection {
         while !Task.isCancelled {
             do {
                 let message = try await task.receive()
+                lastInboundTime = Date()
                 let data: Data
                 switch message {
                 case .data(let d): data = d
@@ -207,23 +224,31 @@ actor T3Connection {
                     return
                 }
                 self.task = nil
-                statusContinuation?.yield(.error(formatWebSocketError(error, task: task)))
+                statusContinuation?.yield(hasEverConnected ? .reconnecting : .error(formatWebSocketError(error, task: task)))
                 scheduleReconnect()
                 return
             }
         }
     }
 
-    private func heartbeatLoop() async {
+    /// Fast stalled-socket detection (#44784): replaces silent dead sockets promptly.
+    private func heartbeatLoop(for candidate: URLSessionWebSocketTask) async {
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 5_000_000_000)
-            if Task.isCancelled { return }
+            if Task.isCancelled || !isCurrentTask(candidate) { return }
+            if Date().timeIntervalSince(lastInboundTime) > 22 {
+                teardownConnection(yieldOffline: false)
+                statusContinuation?.yield(.reconnecting)
+                scheduleReconnect()
+                return
+            }
             do {
                 try await send([.ping])
             } catch {
-                if Task.isCancelled {
-                    return
-                }
+                if Task.isCancelled || !isCurrentTask(candidate) { return }
+                teardownConnection(yieldOffline: false)
+                statusContinuation?.yield(.reconnecting)
+                scheduleReconnect()
                 return
             }
         }

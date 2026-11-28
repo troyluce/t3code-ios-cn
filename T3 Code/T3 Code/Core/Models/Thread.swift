@@ -1,14 +1,50 @@
 import Foundation
 
-enum RuntimeMode: String, Codable, Sendable {
+enum RuntimeMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case approvalRequired = "approval-required"
     case autoAcceptEdits  = "auto-accept-edits"
-    case automatic       = "auto"
+    case automatic        = "auto"
     case fullAccess       = "full-access"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .approvalRequired: "逐项审批"
+        case .autoAcceptEdits: "自动接受编辑"
+        case .automatic: "自动模式"
+        case .fullAccess: "完全访问"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .approvalRequired: "需审批"
+        case .autoAcceptEdits: "自动编辑"
+        case .automatic: "自动"
+        case .fullAccess: "完全访问"
+        }
+    }
 }
 
-enum ProviderInteractionMode: String, Codable, Sendable {
+enum ProviderInteractionMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case `default`, plan
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .default: "执行模式"
+        case .plan: "规划模式"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .default: "执行"
+        case .plan: "规划"
+        }
+    }
 }
 
 enum LatestTurnState: String, Codable, Sendable {
@@ -69,7 +105,7 @@ struct OrchestrationSession: Codable, Hashable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         threadId = try c.decode(ThreadID.self, forKey: .threadId)
-        status = try c.decode(SessionStatus.self, forKey: .status)
+        status = (try? c.decode(SessionStatus.self, forKey: .status)) ?? .ready
         providerName = try c.decodeIfPresent(String.self, forKey: .providerName)
         providerInstanceId = try c.decodeIfPresent(ProviderInstanceID.self, forKey: .providerInstanceId)
         runtimeMode = (try? c.decode(RuntimeMode.self, forKey: .runtimeMode)) ?? .fullAccess
@@ -104,16 +140,39 @@ struct ThreadShell: Codable, Hashable, Sendable, Identifiable {
     let createdAt: Date
     var updatedAt: Date
     var archivedAt: Date?
+    var pinnedAt: Date?
+    var settledAt: Date?
+    var settledOverride: String?
+    var snoozedUntil: String?
+    var snoozedAt: Date?
     var session: OrchestrationSession?
     var latestUserMessageAt: Date?
     var hasPendingApprovals: Bool
     var hasPendingUserInput: Bool
+    var hasPendingSecretRequest: Bool
     var hasActionableProposedPlan: Bool
+    var queuedCount: Int
+    var subagentCount: Int
+    var linkedPullRequestNumber: Int?
+    var linkedPullRequestURL: String?
+
+    var isPinned: Bool { pinnedAt != nil }
+    var isWorking: Bool { latestTurn?.state == .running || session?.status == .running }
+    var isSnoozed: Bool { IndefiniteSnooze.isEffectivelySnoozed(snoozedUntil: snoozedUntil) }
+    var isIndefinitelySnoozed: Bool { IndefiniteSnooze.isIndefinite(snoozedUntil) }
+    var isSettled: Bool {
+        if settledOverride == "active" { return false }
+        if settledOverride == "settled" { return true }
+        return settledAt != nil && !isWorking
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id, projectId, title, modelSelection, runtimeMode, interactionMode, branch,
-             worktreePath, latestTurn, createdAt, updatedAt, archivedAt, session,
-             latestUserMessageAt, hasPendingApprovals, hasPendingUserInput, hasActionableProposedPlan
+             worktreePath, latestTurn, createdAt, updatedAt, archivedAt, pinnedAt,
+             settledAt, settledOverride, snoozedUntil, snoozedAt, session,
+             latestUserMessageAt, hasPendingApprovals, hasPendingUserInput,
+             hasPendingSecretRequest, hasActionableProposedPlan, queuedCount,
+             subagentCount, linkedPullRequestNumber, linkedPullRequestURL
     }
 
     init(from decoder: Decoder) throws {
@@ -122,7 +181,7 @@ struct ThreadShell: Codable, Hashable, Sendable, Identifiable {
         projectId = try c.decode(ProjectID.self, forKey: .projectId)
         title = try c.decode(String.self, forKey: .title)
         modelSelection = try c.decode(ModelSelection.self, forKey: .modelSelection)
-        runtimeMode = try c.decode(RuntimeMode.self, forKey: .runtimeMode)
+        runtimeMode = (try? c.decode(RuntimeMode.self, forKey: .runtimeMode)) ?? .fullAccess
         interactionMode = (try? c.decode(ProviderInteractionMode.self, forKey: .interactionMode)) ?? .default
         branch = try c.decodeIfPresent(String.self, forKey: .branch)
         worktreePath = try c.decodeIfPresent(String.self, forKey: .worktreePath)
@@ -130,12 +189,22 @@ struct ThreadShell: Codable, Hashable, Sendable, Identifiable {
         createdAt = try ISO8601Decoder.decodeDate(c, key: .createdAt)
         updatedAt = try ISO8601Decoder.decodeDate(c, key: .updatedAt)
         archivedAt = (try c.decodeIfPresent(String.self, forKey: .archivedAt)).flatMap(ISO8601Decoder.parse)
+        pinnedAt = (try? c.decodeIfPresent(String.self, forKey: .pinnedAt)).flatMap(ISO8601Decoder.parse)
+        settledAt = (try? c.decodeIfPresent(String.self, forKey: .settledAt)).flatMap(ISO8601Decoder.parse)
+        settledOverride = try? c.decodeIfPresent(String.self, forKey: .settledOverride)
+        snoozedUntil = try? c.decodeIfPresent(String.self, forKey: .snoozedUntil)
+        snoozedAt = (try? c.decodeIfPresent(String.self, forKey: .snoozedAt)).flatMap(ISO8601Decoder.parse)
         session = try c.decodeIfPresent(OrchestrationSession.self, forKey: .session)
         latestUserMessageAt = (try c.decodeIfPresent(String.self, forKey: .latestUserMessageAt))
             .flatMap(ISO8601Decoder.parse)
         hasPendingApprovals = (try? c.decode(Bool.self, forKey: .hasPendingApprovals)) ?? false
         hasPendingUserInput = (try? c.decode(Bool.self, forKey: .hasPendingUserInput)) ?? false
+        hasPendingSecretRequest = (try? c.decode(Bool.self, forKey: .hasPendingSecretRequest)) ?? false
         hasActionableProposedPlan = (try? c.decode(Bool.self, forKey: .hasActionableProposedPlan)) ?? false
+        queuedCount = (try? c.decode(Int.self, forKey: .queuedCount)) ?? 0
+        subagentCount = (try? c.decode(Int.self, forKey: .subagentCount)) ?? 0
+        linkedPullRequestNumber = try? c.decodeIfPresent(Int.self, forKey: .linkedPullRequestNumber)
+        linkedPullRequestURL = try? c.decodeIfPresent(String.self, forKey: .linkedPullRequestURL)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -152,13 +221,23 @@ struct ThreadShell: Codable, Hashable, Sendable, Identifiable {
         try c.encode(ISO8601Decoder.formatter.string(from: createdAt), forKey: .createdAt)
         try c.encode(ISO8601Decoder.formatter.string(from: updatedAt), forKey: .updatedAt)
         if let archivedAt { try c.encode(ISO8601Decoder.formatter.string(from: archivedAt), forKey: .archivedAt) }
+        if let pinnedAt { try c.encode(ISO8601Decoder.formatter.string(from: pinnedAt), forKey: .pinnedAt) }
+        if let settledAt { try c.encode(ISO8601Decoder.formatter.string(from: settledAt), forKey: .settledAt) }
+        try c.encodeIfPresent(settledOverride, forKey: .settledOverride)
+        try c.encodeIfPresent(snoozedUntil, forKey: .snoozedUntil)
+        if let snoozedAt { try c.encode(ISO8601Decoder.formatter.string(from: snoozedAt), forKey: .snoozedAt) }
         try c.encodeIfPresent(session, forKey: .session)
         if let latestUserMessageAt {
             try c.encode(ISO8601Decoder.formatter.string(from: latestUserMessageAt), forKey: .latestUserMessageAt)
         }
         try c.encode(hasPendingApprovals, forKey: .hasPendingApprovals)
         try c.encode(hasPendingUserInput, forKey: .hasPendingUserInput)
+        try c.encode(hasPendingSecretRequest, forKey: .hasPendingSecretRequest)
         try c.encode(hasActionableProposedPlan, forKey: .hasActionableProposedPlan)
+        try c.encode(queuedCount, forKey: .queuedCount)
+        try c.encode(subagentCount, forKey: .subagentCount)
+        try c.encodeIfPresent(linkedPullRequestNumber, forKey: .linkedPullRequestNumber)
+        try c.encodeIfPresent(linkedPullRequestURL, forKey: .linkedPullRequestURL)
     }
 }
 
@@ -175,31 +254,100 @@ struct ThreadDetail: Hashable, Sendable, Identifiable {
     let createdAt: Date
     var updatedAt: Date
     var archivedAt: Date?
+    var pinnedAt: Date?
+    var settledAt: Date?
+    var settledOverride: String?
+    var snoozedUntil: String?
     var messages: [Message]
     var session: OrchestrationSession?
     var proposedPlans: [ProposedPlan]
     var activities: [ThreadActivity]
+    var queuedRuns: [QueuedRunItem]
+    var subagents: [SubagentItem]
+    var pendingSecretRequests: [PendingSecretRequest]
+    var completedTurnCount: Int
 }
 
 extension ThreadDetail {
     nonisolated static func decode(from any: Any) throws -> ThreadDetail {
-        let data = try JSONSerialization.data(withJSONObject: any)
         guard let dict = any as? [String: Any] else {
             throw DecodingError.dataCorrupted(.init(codingPath: [],
                 debugDescription: "ThreadDetail expected an object"))
         }
-        let baseDict = dict.filter { key, _ in
-            !["proposedPlans", "activities"].contains(key)
-        }
+        let excludedKeys: Set<String> = [
+            "proposedPlans", "activities", "queuedRuns", "subagents", "pendingSecretRequests"
+        ]
+        let baseDict = dict.filter { key, _ in !excludedKeys.contains(key) }
         let baseData = try JSONSerialization.data(withJSONObject: baseDict)
         let decoder = JSONDecoder()
         let base = try decoder.decode(BaseThreadDetail.self, from: baseData)
-        _ = data
 
         let proposedPlans: [ProposedPlan] = (dict["proposedPlans"] as? [[String: Any]] ?? [])
             .compactMap { ProposedPlan.decode(from: $0) }
         let activities: [ThreadActivity] = (dict["activities"] as? [[String: Any]] ?? [])
             .compactMap { ThreadActivity.decode(from: $0) }
+
+        let queuedRuns: [QueuedRunItem] = (dict["queuedRuns"] as? [[String: Any]] ?? []).compactMap { raw in
+            guard let id = raw["id"] as? String else { return nil }
+            let text = (raw["text"] as? String) ?? ""
+            let created = (raw["createdAt"] as? String).flatMap(ISO8601Decoder.parse) ?? Date()
+            let count = (raw["attachmentsCount"] as? Int) ?? 0
+            return QueuedRunItem(id: id, text: text, createdAt: created, attachmentsCount: count)
+        }
+
+        let subagents: [SubagentItem] = (dict["subagents"] as? [[String: Any]] ?? []).compactMap { raw in
+            guard let id = raw["id"] as? String else { return nil }
+            let title = (raw["title"] as? String)
+                ?? (raw["role"] as? String)
+                ?? (raw["name"] as? String)
+                ?? "子智能体"
+            let status = (raw["status"] as? String) ?? "running"
+            let childId = (raw["childThreadId"] as? String) ?? (raw["threadId"] as? String)
+            let model = raw["model"] as? String
+            let summary = (raw["summary"] as? String) ?? (raw["result"] as? String)
+            let updated = (raw["updatedAt"] as? String).flatMap(ISO8601Decoder.parse) ?? Date()
+            return SubagentItem(
+                id: id,
+                title: title,
+                status: status,
+                childThreadId: childId,
+                model: model,
+                summary: summary,
+                updatedAt: updated
+            )
+        }
+
+        let secretRequests: [PendingSecretRequest] = (dict["pendingSecretRequests"] as? [[String: Any]] ?? []).compactMap { raw in
+            guard let turnItemId = (raw["turnItemId"] as? String) ?? (raw["id"] as? String),
+                  let label = raw["label"] as? String else { return nil }
+            let reason = (raw["reason"] as? String) ?? ""
+            let urlString = raw["url"] as? String
+            let placeholder = raw["placeholder"] as? String
+            let delivery = raw["delivery"] as? String
+            let rawFields = raw["fields"] as? [[String: Any]] ?? []
+            let fields: [SecretRequestField] = rawFields.compactMap { f in
+                guard let name = f["name"] as? String,
+                      let fieldLabel = f["label"] as? String else { return nil }
+                return SecretRequestField(
+                    name: name,
+                    label: fieldLabel,
+                    placeholder: f["placeholder"] as? String,
+                    isSecret: (f["secret"] as? Bool) ?? true
+                )
+            }
+            let created = (raw["createdAt"] as? String).flatMap(ISO8601Decoder.parse) ?? Date()
+            return PendingSecretRequest(
+                turnItemId: turnItemId,
+                threadId: base.id,
+                label: label,
+                reason: reason,
+                urlString: urlString,
+                placeholder: placeholder,
+                delivery: delivery,
+                fields: fields,
+                createdAt: created
+            )
+        }
 
         return ThreadDetail(
             id: base.id,
@@ -214,10 +362,18 @@ extension ThreadDetail {
             createdAt: base.createdAt,
             updatedAt: base.updatedAt,
             archivedAt: base.archivedAt,
+            pinnedAt: base.pinnedAt,
+            settledAt: base.settledAt,
+            settledOverride: base.settledOverride,
+            snoozedUntil: base.snoozedUntil,
             messages: base.messages.sorted { $0.createdAt < $1.createdAt },
             session: base.session,
             proposedPlans: proposedPlans,
-            activities: activities
+            activities: activities,
+            queuedRuns: queuedRuns,
+            subagents: subagents,
+            pendingSecretRequests: secretRequests,
+            completedTurnCount: base.completedTurnCount
         )
     }
 }
@@ -235,12 +391,18 @@ private struct BaseThreadDetail: Decodable {
     let createdAt: Date
     let updatedAt: Date
     let archivedAt: Date?
+    let pinnedAt: Date?
+    let settledAt: Date?
+    let settledOverride: String?
+    let snoozedUntil: String?
     let messages: [Message]
     let session: OrchestrationSession?
+    let completedTurnCount: Int
 
     private enum CodingKeys: String, CodingKey {
         case id, projectId, title, modelSelection, runtimeMode, interactionMode, branch,
-             worktreePath, latestTurn, createdAt, updatedAt, archivedAt, messages, session
+             worktreePath, latestTurn, createdAt, updatedAt, archivedAt, pinnedAt,
+             settledAt, settledOverride, snoozedUntil, messages, session, completedTurnCount
     }
 
     init(from decoder: Decoder) throws {
@@ -249,7 +411,7 @@ private struct BaseThreadDetail: Decodable {
         projectId = try c.decode(ProjectID.self, forKey: .projectId)
         title = try c.decode(String.self, forKey: .title)
         modelSelection = try c.decode(ModelSelection.self, forKey: .modelSelection)
-        runtimeMode = try c.decode(RuntimeMode.self, forKey: .runtimeMode)
+        runtimeMode = (try? c.decode(RuntimeMode.self, forKey: .runtimeMode)) ?? .fullAccess
         interactionMode = (try? c.decode(ProviderInteractionMode.self, forKey: .interactionMode)) ?? .default
         branch = try c.decodeIfPresent(String.self, forKey: .branch)
         worktreePath = try c.decodeIfPresent(String.self, forKey: .worktreePath)
@@ -257,8 +419,13 @@ private struct BaseThreadDetail: Decodable {
         createdAt = try ISO8601Decoder.decodeDate(c, key: .createdAt)
         updatedAt = try ISO8601Decoder.decodeDate(c, key: .updatedAt)
         archivedAt = (try c.decodeIfPresent(String.self, forKey: .archivedAt)).flatMap(ISO8601Decoder.parse)
+        pinnedAt = (try? c.decodeIfPresent(String.self, forKey: .pinnedAt)).flatMap(ISO8601Decoder.parse)
+        settledAt = (try? c.decodeIfPresent(String.self, forKey: .settledAt)).flatMap(ISO8601Decoder.parse)
+        settledOverride = try? c.decodeIfPresent(String.self, forKey: .settledOverride)
+        snoozedUntil = try? c.decodeIfPresent(String.self, forKey: .snoozedUntil)
         messages = (try? c.decode([Message].self, forKey: .messages)) ?? []
         session = try c.decodeIfPresent(OrchestrationSession.self, forKey: .session)
+        completedTurnCount = (try? c.decode(Int.self, forKey: .completedTurnCount)) ?? 0
     }
 }
 
@@ -267,11 +434,12 @@ struct ProjectShell: Codable, Hashable, Sendable, Identifiable {
     var title: String
     var workspaceRoot: String
     var defaultModelSelection: ModelSelection?
+    var defaultThreadEnvMode: String?
     let createdAt: Date
     var updatedAt: Date
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, workspaceRoot, defaultModelSelection, createdAt, updatedAt
+        case id, title, workspaceRoot, defaultModelSelection, defaultThreadEnvMode, createdAt, updatedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -280,6 +448,7 @@ struct ProjectShell: Codable, Hashable, Sendable, Identifiable {
         title = try c.decode(String.self, forKey: .title)
         workspaceRoot = try c.decode(String.self, forKey: .workspaceRoot)
         defaultModelSelection = try c.decodeIfPresent(ModelSelection.self, forKey: .defaultModelSelection)
+        defaultThreadEnvMode = try? c.decodeIfPresent(String.self, forKey: .defaultThreadEnvMode)
         createdAt = try ISO8601Decoder.decodeDate(c, key: .createdAt)
         updatedAt = try ISO8601Decoder.decodeDate(c, key: .updatedAt)
     }
@@ -290,6 +459,7 @@ struct ProjectShell: Codable, Hashable, Sendable, Identifiable {
         try c.encode(title, forKey: .title)
         try c.encode(workspaceRoot, forKey: .workspaceRoot)
         try c.encodeIfPresent(defaultModelSelection, forKey: .defaultModelSelection)
+        try c.encodeIfPresent(defaultThreadEnvMode, forKey: .defaultThreadEnvMode)
         try c.encode(ISO8601Decoder.formatter.string(from: createdAt), forKey: .createdAt)
         try c.encode(ISO8601Decoder.formatter.string(from: updatedAt), forKey: .updatedAt)
     }
@@ -309,6 +479,24 @@ struct VcsWorkingTreeSummary: Hashable, Sendable {
     let deletions: Int
 }
 
+struct VcsPullRequestStatus: Hashable, Sendable {
+    let number: Int
+    let title: String
+    let url: String
+    let state: String
+    let isDraft: Bool
+}
+
+struct VcsRefItem: Identifiable, Hashable, Sendable {
+    let name: String
+    let isRemote: Bool
+    let isCurrent: Bool
+    let isDefault: Bool
+    let worktreePath: String?
+
+    var id: String { name }
+}
+
 struct VcsStatusSummary: Hashable, Sendable {
     let isRepo: Bool
     let refName: String?
@@ -317,6 +505,7 @@ struct VcsStatusSummary: Hashable, Sendable {
     let aheadCount: Int
     let behindCount: Int
     let workingTree: VcsWorkingTreeSummary
+    let pr: VcsPullRequestStatus?
 
     nonisolated static func decode(from any: Any) throws -> VcsStatusSummary {
         let data = try JSONSerialization.data(withJSONObject: any)
@@ -334,7 +523,16 @@ struct VcsStatusSummary: Hashable, Sendable {
                 },
                 insertions: root.workingTree.insertions,
                 deletions: root.workingTree.deletions
-            )
+            ),
+            pr: root.pr.map {
+                VcsPullRequestStatus(
+                    number: $0.number,
+                    title: $0.title,
+                    url: $0.url,
+                    state: $0.state,
+                    isDraft: $0.isDraft ?? false
+                )
+            }
         )
     }
 }
@@ -350,6 +548,13 @@ private struct VcsStatusSummaryPayload: Decodable {
         let insertions: Int
         let deletions: Int
     }
+    struct PRPayload: Decodable {
+        let number: Int
+        let title: String
+        let url: String
+        let state: String
+        let isDraft: Bool?
+    }
 
     let isRepo: Bool
     let refName: String?
@@ -358,6 +563,7 @@ private struct VcsStatusSummaryPayload: Decodable {
     let aheadCount: Int
     let behindCount: Int
     let workingTree: WorkingTreePayload
+    let pr: PRPayload?
 }
 
 struct VcsPullSummary: Hashable, Sendable {
@@ -381,9 +587,13 @@ private struct VcsPullSummaryPayload: Decodable {
 enum GitStackedAction: String, Sendable {
     case commit
     case push
+    case createPr = "create_pr"
+    case commitPush = "commit_push"
+    case commitPushPr = "commit_push_pr"
 }
 
 struct GitActionSummary: Hashable, Sendable {
     let toastTitle: String
     let toastDescription: String?
+    let prURL: String?
 }

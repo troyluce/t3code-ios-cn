@@ -1,209 +1,50 @@
-# T3 Code for iOS
+# T3 Code 中文版 for iOS 17+ (v2.4.0)
 
-T3 Code is a native iOS client for the T3 Code desktop server. It connects to your Mac over WebSocket and gives you a mobile interface to your AI coding agents — create threads, send prompts, attach images, and receive streaming responses in real time.
+对齐 `pingdotgg/t3code` `v0.1.14-nightly.20261128.5385`（`t3code-android-internal-2.4.0-834.apk`）移动端全部核心功能与界面体系的原生 SwiftUI iOS 客户端，完整汉化并适配 **iOS 17.0+** 与 **TrollStore** 安装。
 
-## Overview
+## 基本信息
 
-|                     |                                                                              |
-| ------------------- | ---------------------------------------------------------------------------- |
-| **Platform**        | iOS 17+ (iPhone, iPad)                                                       |
-| **UI Framework**    | SwiftUI                                                                      |
-| **Reactivity**      | Swift `@Observable` (Observation framework)                                  |
-| **Networking**      | WebSocket via `URLSessionWebSocketTask` + custom Effect RPC protocol         |
-| **Auth**            | Bearer token obtained through pairing with the desktop app, stored in Keychain |
-| **Minimum Target**  | iOS 17.0                                                                     |
-| **Bundle ID**       | `com.belweave.T3-Code`                                                       |
+| 项目 | 参数 |
+| --- | --- |
+| **显示名称** | `T3 Code 中文` |
+| **版本号** | `2.4.0`（Build `5`） |
+| **对齐移动端基线** | Android `2.4.0-834`（`v0.1.14-nightly.20261128.5385`） |
+| **最低系统版本** | **iOS 17.0**（`IPHONEOS_DEPLOYMENT_TARGET = 17.0`） |
+| **架构与签名** | `arm64`，Ad-hoc 签名（适配 TrollStore 直接安装） |
+| **Bundle ID** | `com.belweave.T3-Code` |
+| **界面语言** | 简体中文（`zh-Hans`） |
 
-## How It Works
+## v2.4.0 同步功能清单
 
-1. **Pairing** — Open the desktop T3 Code app, go to Settings → Connections → Network access, and copy the pairing URL.
-2. **Connect** — Paste the URL (or manually enter the server URL + one-time token) in the iOS app. The app exchanges the one-time token for a long-lived bearer token over HTTPS and stores it in the Keychain.
-3. **Streaming** — Once paired, the app opens a WebSocket to the server at `/ws` and maintains a persistent connection with automatic heartbeat/keep-alive.
-4. **Real-time sync** — The app subscribes to `orchestration.subscribeShell` (projects + threads list) and `orchestration.subscribeThread` (individual thread messages + events). All data updates stream in live.
-5. **Sending messages** — Text and optional image attachments (via PhotosPicker) are dispatched through `orchestration.dispatchCommand` with the `thread.turn.start` command. Responses stream back as `thread.message-sent` events.
+1. **底部五栏工作区导航与悬浮胶囊栏**
+   - 对齐 Android 2.4.0 的 **聊天 (`Threads`) / 拉取 (`Pull Requests`) / 议题 (`Issues`) / 用量 (`Usage`) / 设置 (`Settings`)** 五栏架构。
+   - 支持 **悬浮胶囊栏 + 右侧圆形新建按钮** 与 **贴底标准栏** 自由切换，支持自定义显示/隐藏底栏模块，进入会话详情时自动收起底栏。
+2. **六套官方移动端主题色板**
+   - 完整内置 `T3 Code`、`T3 Chat`、`Grove 森绿`、`Ocean 海蓝`、`Ember 暖焰`、`Iris 鸢尾` 明暗双态色板，搭配系统/浅色/深色外观切换。
+3. **会话工作台生命周期管理**
+   - 支持会话分组货架（**运行中 / 已置顶 / 进行中 / 已暂缓 / 已结项**）与按项目分组视图切换。
+   - 支持会话置顶、结项、归档（含底部 **5 秒撤销条**）、暂缓（1小时 / 4小时 / 明天上午 / 一周后 / **无限期暂缓** `9999-12-31T23:59:59.000Z`）、自动重生成标题与全文跨会话搜索。
+   - 支持远程主机 CPU / 内存 / 磁盘高负载告警横幅与资源面板、多服务器环境保存/切换/重命名、添加远程项目目录与新建仓库。
+   - 新建会话支持 **本地主目录 (`root`)** 与 **独立 Git 工作树 (`worktree`) + 基准分支选择**。
+4. **增强对话与多模态输入**
+   - 输入框支持：**图片涂鸦标注 (`PencilKit`)**、任意文件 HTTP 直传附件、`@` 工作区文件与目录上下文选择器、`/clear` 清空上下文与 `/plan` 规划模式斜杠命令、中文语音听写输入。
+   - 运行中发送策略切换（**立即引导 `steer` / 加入队列 `queue` / 中断重跑 `restart`**）与待发队列管理（插队立即发送、编辑、取消）。
+   - 消息气泡支持：Markdown 原生横向滚动表格与对齐复制、代码块复制与 HTML/Markdown 渲染预览、可点击 `file:line` 代码位置芯片、助手最终回复分享、图片全屏缩放与保存相册。
+   - 会话内支持：**私密密钥请求卡片 (`SecretRequestCard`，保留 URL 方括号参数)**、子智能体运行面板与一键停止、Git 分支切换与堆叠操作（提交 / 推送 / 创建 PR）、断线重连假死检测与悬浮运行胶囊。
+5. **工作区文件浏览器、交互式终端与差异审阅**
+   - **文件浏览器**：目录层级浏览、文件名快速搜索、全文代码检索、代码行号高亮、Markdown 渲染预览、CSV/TSV 表格预览及媒体图片预览。
+   - **远程终端**：基于 `terminal.open` / `terminal.attach` 实时流式终端，支持 `ESC` / `TAB` / `Ctrl+C` / 方向键快捷栏与清屏。
+   - **代码差异审阅**：支持分支变更、未提交变更与单轮变更切换，支持排除测试文件及展开 Unified Diff。
+6. **拉取请求、议题、用量统计、定时任务与扫码配对**
+   - **拉取请求 (`Pull Requests`)**：按状态/参与度/项目筛选，查看 CI 检查、评论线程、变更文件 Diff（支持 **标记已读** 与 **隐藏已读文件**）、发表评论、提交评审（批准/需修改/评论）及合并/关闭操作。
+   - **议题 (`Issues`)**：状态与指派筛选、200 字符安全搜索、新建 GitHub/Linear 议题、状态流转、评论回复及一键“以此议题新建会话”。
+   - **用量统计 (`Usage`)**：订阅配额窗口进度与重置时间、本地智能体用量读取一键授权、7/30/90 天费用与词元趋势柱状图（iOS 17 `Charts`）及按模型明细。
+   - **定时任务 (`Scheduled Tasks`)**：在设置中管理按间隔、每日定时、单次与 Webhook 自动任务，支持启停、立即运行、新建与删除。
+   - **扫码配对 (`AVFoundation`)**：相机直接扫描桌面端配对二维码完成一键连接。
 
-## Project Structure
+## 构建与回归测试
 
-```
-T3 Code/
-├── T3 Code.xcodeproj/
-│   └── project.pbxproj                # Xcode project configuration
-├── Info.plist                          # App manifest (permissions, ATS, orientations)
-├── T3 Code/
-│   ├── T3_CodeApp.swift                # @main app entry point
-│   ├── Assets.xcassets/                # App icon, accent color assets
-│   ├── App/
-│   │   ├── AppRoot.swift               # Root view — routes based on session state (paired / unpaired)
-│   │   ├── MainTabView.swift           # 5-tab navigation: Projects, Plan, Chat, Files, Settings
-│   │   ├── AppEnvironment.swift        # @Observable global session & connection state
-│   │   └── AppPreferences.swift        # Enums for appearance, accent, transcript density, composer size
-│   ├── Core/
-│   │   ├── Models/
-│   │   │   ├── Identifiers.swift       # ThreadID, ProjectID, MessageID, TurnID, CommandID, ProviderInstanceID
-│   │   │   ├── Message.swift           # Message, MessageRole, ChatImageAttachment, ISO8601DateFormatter
-│   │   │   ├── Thread.swift            # ThreadShell, ThreadDetail, OrchestrationSession, LatestTurn, ProjectShell
-│   │   │   ├── ModelSelection.swift     # ModelSelection, ProviderOptionSelection, ProviderOptionValue
-│   │   │   ├── ServerConfig.swift       # ServerRuntimeConfig, ServerProvider, ServerProviderModel
-│   │   │   ├── EnvironmentDescriptor.swift  # Server environment bootstrap descriptor
-│   │   │   └── ServerEvent.swift        # ShellStreamItem, ThreadStreamItem, ThreadEvent decoding
-│   │   ├── Networking/
-│   │   │   ├── T3Connection.swift       # Actor-managed WebSocket with heartbeat, reconnect, status stream
-│   │   │   ├── T3Client.swift           # Actor-managed RPC client: request, subscribe, dispatch turn
-│   │   │   ├── EffectRPC.swift          # Effect RPC message protocol encoder / decoder
-│   │   │   └── Auth/
-│   │   │       ├── PairingFlow.swift    # HTTPS pairing: environment fetch, token exchange, WS token issuance
-│   │   │       └── KeychainStore.swift  # Secure credential storage (bearer token, server URL)
-│   │   └── Stores/
-│   │       ├── ThreadListStore.swift    # @Observable store — subscribes to shell stream, holds projects & threads
-│   │       └── ThreadStore.swift        # @Observable store — subscribes to thread stream, holds messages & session
-│   ├── DesignSystem/
-│   │   ├── T3Color.swift                # Semantic color tokens (surface, text, separator, status) with dark mode
-│   │   ├── T3Typography.swift           # Type scale using DM Sans (falls back to system), code font variants
-│   │   ├── T3Spacing.swift              # Spacing & radius tokens (xxs…xxxl, sm…xl)
-│   │   └── Components/
-│   │       ├── MessageBubble.swift       # Chat bubble with role header, Markdown body, streaming dots
-│   │       ├── ConnectionPill.swift      # Capsule indicator showing connection status (offline/connecting/connected/error)
-│   │       ├── PrimaryButton.swift       # Filled + outlined button styles
-│   │       └── StreamingDots.swift       # Animated three-dot "typing" indicator
-│   └── Features/
-│       ├── Connection/
-│       │   └── ConnectionSetupView.swift  # Pairing form: server URL, token, paste-link, connect
-│       ├── Threads/
-│       │   ├── ThreadsListView.swift      # Plan tab — custom nav bar, project sections, active thread list
-│       │   ├── ThreadRow.swift            # Thread row: icon, title, model, branch, relative date, status
-│       │   └── NewThreadView.swift        # Thread creation form: project picker, prompt, model, mode, access
-│       ├── Thread/
-│       │   ├── ThreadView.swift           # Thread detail container — timeline + composer, nav bar title
-│       │   ├── MessageTimelineView.swift  # Lazy scrollable message list with auto-scroll to bottom
-│       │   └── ComposerView.swift         # Message input: text editor, image picker, send button
-│       └── Settings/
-│           └── SettingsView.swift         # Appearance, accent, transcript density, composer size, server, sign out
-```
-
-## Architecture Decisions
-
-### @Observable State Management
-
-All state is managed through Swift's `@Observable` macro rather than `@ObservableObject` / `@StateObject` / Combine. Three main stores:
-
-| Store              | Scope         | Holds                                                                 |
-| ------------------ | ------------- | --------------------------------------------------------------------- |
-| `AppEnvironment`   | Global        | Session state, connection status, `T3Client`, `T3Connection`, `ServerRuntimeConfig` |
-| `ThreadListStore`  | Global        | `[ProjectShell]`, `[ThreadShell]`, subscribes to `orchestration.subscribeShell` |
-| `ThreadStore`      | Per-thread    | `ThreadDetail`, `[Message]`, `OrchestrationSession`, subscribes to `orchestration.subscribeThread` |
-
-`AppEnvironment` is injected via `.environment(env)` and accessed with `@Environment(AppEnvironment.self)`.
-
-### Actor-Isolated Networking
-
-Both `T3Connection` and `T3Client` are Swift `actor` types, ensuring thread-safe access to WebSocket state, pending response continuations, and stream subscribers.
-
-- **T3Connection** manages the raw WebSocket lifecycle: connect, disconnect, heartbeat loop (every 5s), receive loop, send.
-- **T3Client** sits one layer above — it manages request/response matching via `withCheckedThrowingContinuation`, stream subscriptions with per-requestId callbacks, and demultiplexes inbound `EffectRPCMessage` frames.
-
-### Effect RPC Protocol
-
-The app communicates with the T3 Code server over a single WebSocket using a custom Effect RPC framing:
-
-- **Outbound**: `Request` (id, tag, payload), `Interrupt`, `Ack`, `Ping`, `Pong`, `Eof`
-- **Inbound**: `Chunk` (streamed values), `Exit` (success/failure terminal), `Defect` (fatal error), `Ping`, `Pong`
-
-Each request gets a unique ID. Responses are matched by request ID. Stream subscriptions receive `Chunk` frames and must acknowledge with `Ack`.
-
-### Streaming Events
-
-Two persistent subscriptions drive the UI:
-
-1. **Shell stream** (`orchestration.subscribeShell`) — delivers initial `snapshot` of all projects and threads, then incremental `project-upserted`, `project-removed`, `thread-upserted`, `thread-removed` events.
-2. **Thread stream** (`orchestration.subscribeThread`) — delivers a `snapshot` with full `ThreadDetail` (including messages), then incremental events like `thread.message-sent` (new/updated message) and `thread.session-set` (session status changes).
-
-### Auth Flow
-
-```
-[Desktop App] → generates pairing URL with ?token=... 
-                  ↓
-[iOS App]     → PairingFlow.parsePairingURL() extracts server URL + token
-                  ↓
-[iOS App]     → GET /.well-known/t3/environment (validates server)
-                  ↓
-[iOS App]     → POST /api/auth/bootstrap/bearer (exchanges one-time token for session)
-                  ↓
-[iOS App]     → Saves bearer token in Keychain via KeychainStore
-                  ↓
-[iOS App]     → POST /api/auth/ws-token (before each WebSocket connection, issues short-lived WS token)
-                  ↓
-[iOS App]     → Opens WebSocket to /ws?wsToken=... with Bearer token header
-```
-
-Credentials persist across app launches via `KeychainStore` (using `kSecClassGenericPassword` with `kSecAttrAccessibleAfterFirstUnlock`).
-
-### Design System
-
-- **Colors** — Semantic tokens (`T3Color.primary`, `.surface`, `.textPrimary`, `.separator`, etc.) with automatic dark mode via `UIColor(dynamicProvider:)`.
-- **Typography** — Uses DM Sans when available (falls back to system), with named styles from `.largeTitle` to `.caption` plus `.code` and `.codeBlock` monospaced variants.
-- **Spacing** — Defined as a fixed scale (`xxs`=2, `xs`=4, …, `xxxl`=32) and radius scale (`sm`=6, `md`=10, `lg`=14, `xl`=20).
-- **Components** — Reusable: `MessageBubble` (role header + Markdown body + streaming indicator), `ConnectionPill`, `PrimaryButton`/`SecondaryButton`, `StreamingDots`.
-
-## User Preferences (AppStorage)
-
-| Key                 | Type   | Options                                   | Default    |
-| ------------------- | ------ | ----------------------------------------- | ---------- |
-| `appearance`        | String | `system`, `light`, `dark`                 | `system`   |
-| `accent`            | String | `blue`, `violet`, `green`, `orange`       | `blue`     |
-| `transcriptDensity` | String | `compact`, `comfortable`                  | `comfortable` |
-| `composerSize`      | String | `compact`, `comfortable`, `expanded`      | `comfortable` |
-
-## Permissions (Info.plist)
-
-| Key                               | Purpose                                                      |
-| --------------------------------- | ------------------------------------------------------------ |
-| `NSPhotoLibraryUsageDescription`  | Attaching images to messages sent to T3 Code                 |
-| `NSLocalNetworkUsageDescription`  | Connecting to the T3 Code desktop server on LAN or Tailscale |
-| `NSAppTransportSecurity`          | `NSAllowsArbitraryLoads` enabled to allow HTTP connections to local servers |
-
-## Building
-
-1. Open `T3 Code.xcodeproj` in Xcode 15.4+.
-2. Select the **T3 Code** scheme and a connected iOS 17 device or simulator.
-3. The app requires no additional dependencies — it uses only Apple frameworks (SwiftUI, Foundation, Security, PhotosUI).
-4. Press **Run**.
-
-## Key Behaviors
-
-- **Resume session** — If a valid bearer token and server URL exist in the Keychain at launch, the app reconnects automatically without requiring re-pairing.
-- **Auto-scroll** — The message timeline scrolls to the bottom when new messages arrive or the last message's text updates during streaming.
-- **Keyboard dismissal** — Tapping on the message timeline dismisses the keyboard via `UIApplication.dismissKeyboard()`.
-- **Streaming dots** — Shown on the last assistant message when its `streaming` flag is `true`.
-- **Refreshable** — The thread list supports pull-to-refresh, though data is live-streamed and refresh is a no-op.
-- **Error handling** — Network errors surface through `connectionStatus.detail`, RPC errors through `ThreadStore.lastError`, and pairing errors through the connection setup form.
-
-## Data Models
-
-### Enums
-- `MessageRole` — `user`, `assistant`, `system`
-- `RuntimeMode` — `approvalRequired`, `autoAcceptEdits`, `fullAccess`
-- `ProviderInteractionMode` — `default`, `plan`
-- `SessionStatus` — `idle`, `starting`, `running`, `ready`, `interrupted`, `stopped`, `error`
-- `LatestTurnState` — `running`, `interrupted`, `completed`, `error`
-- `ConnectionState` — `offline`, `connecting`, `connected`, `error(String)`
-
-### Structs
-- `ThreadID`, `ProjectID`, `MessageID`, `TurnID`, `CommandID`, `ProviderInstanceID` — strongly-typed wrapper IDs
-- `ThreadShell` — lightweight thread summary from shell stream
-- `ThreadDetail` — full thread with embedded messages array
-- `Message` — individual chat message with role, text, attachments, streaming flag
-- `ChatImageAttachment` — metadata for attached images
-- `ProjectShell` — project summary with title, workspace root
-- `OrchestrationSession` — current session status, provider, runtime mode, active turn
-- `LatestTurn` — state of the most recent turn
-- `ModelSelection` — provider instance + model slug + options
-- `ServerRuntimeConfig` / `ServerProvider` / `ServerProviderModel` — server capability descriptors
-- `UploadImage` — local image prepared for upload (name, mimeType, base64 data URL)
-- `ShellSnapshot`, `ShellStreamItem`, `ThreadStreamItem`, `ThreadEvent` — streaming event types
-
-## Limitations
-
-- **Files tab** — Currently a placeholder ("File browsing coming soon").
-- **No offline mode** — The app requires a live WebSocket connection to function.
-- **Single server** — Only one server configuration is stored at a time.
-- **Image only** — Attachments are limited to images (PhotosPicker with `.images` filter).
+参见 [`.github/workflows/ios17-ipa.yml`](.github/workflows/ios17-ipa.yml)：
+1. 运行 `SendingRegression`、`PairingRegression`、`ProtocolV2Regression` 独立协议回归测试。
+2. 使用 Xcode 26.3 编译 `iphoneos` `arm64` Release 包，强制校验 `MinimumOSVersion = 17.0` 与 Mach-O `LC_BUILD_VERSION` 最低版本 `17.0`。
+3. 执行 `codesign --force --sign -` 生成 TrollStore 安装包 `dist/T3Code-iOS17-zh-Hans-v2.4.0-TrollStore.ipa`。

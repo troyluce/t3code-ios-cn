@@ -46,6 +46,14 @@
 	</array>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>选择照片并发送给 T3 Code。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>保存会话中的图片或标注快照到系统相册。</string>
+	<key>NSCameraUsageDescription</key>
+	<string>扫描桌面端配对二维码或拍摄图片发送给 T3 Code。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>使用语音输入向 T3 Code 口述消息。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>将语音实时识别为文字并填入消息输入框。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>连接局域网或 Tailscale 中的 T3 Code 服务器。</string>
 	<key>NSAppTransportSecurity</key>

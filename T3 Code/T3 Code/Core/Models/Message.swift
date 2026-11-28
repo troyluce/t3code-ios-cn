@@ -15,6 +15,20 @@ struct ChatImageAttachment: Codable, Hashable, Sendable, Identifiable {
     /// Remote asset URL when the server stores images separately.
     let url: String?
 
+    var isFileAttachment: Bool {
+        type == "file" || !mimeType.lowercased().hasPrefix("image/")
+    }
+
+    var formattedSize: String {
+        if sizeBytes >= 1_048_576 {
+            return String(format: "%.1f MB", Double(sizeBytes) / 1_048_576.0)
+        }
+        if sizeBytes >= 1024 {
+            return String(format: "%.0f KB", Double(sizeBytes) / 1024.0)
+        }
+        return "\(sizeBytes) B"
+    }
+
     private enum CodingKeys: String, CodingKey {
         case id, type, name, mimeType, sizeBytes, dataUrl, dataURL, url
     }
@@ -65,7 +79,7 @@ extension ChatImageAttachment {
         let id = (dictionary["id"] as? String) ?? UUID().uuidString
         let type = (dictionary["type"] as? String) ?? "image"
         let name = (dictionary["name"] as? String) ?? ""
-        let mimeType = (dictionary["mimeType"] as? String) ?? "image/jpeg"
+        let mimeType = (dictionary["mimeType"] as? String) ?? (type == "file" ? "application/octet-stream" : "image/jpeg")
         let sizeBytes: Int
         if let i = dictionary["sizeBytes"] as? Int {
             sizeBytes = i

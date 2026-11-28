@@ -20,6 +20,9 @@ final class ThreadStore {
     var activities: [ThreadActivity] = []
     var pendingApprovals: [PendingApproval] = []
     var pendingUserInputs: [PendingUserInput] = []
+    var queuedRuns: [QueuedRunItem] = []
+    var subagents: [SubagentItem] = []
+    var pendingSecretRequests: [PendingSecretRequest] = []
     var lastError: String?
     var isSending: Bool = false
 
@@ -57,6 +60,11 @@ final class ThreadStore {
         return isSending
     }
 
+    var activeActivityTitle: String? {
+        let rendered = RenderableActivity.collapse(activities)
+        return rendered.last(where: { $0.isRunning })?.title
+    }
+
     var diffChanges: [ThreadDiffChange] {
         let rendered = RenderableActivity.collapse(activities)
         return rendered
@@ -76,10 +84,14 @@ final class ThreadStore {
 
     func sendMessage(text: String,
                      attachments: [UploadImage],
+                     fileAttachments: [UploadLocalFile] = [],
+                     workspaceContext: [WorkspaceContextChip] = [],
+                     followUpMode: FollowUpBehavior? = nil,
+                     freshContext: Bool = false,
                      fallbackModelSelection: ModelSelection?) async {
         guard let client else { return }
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || !attachments.isEmpty else { return }
+        let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanText.isEmpty || !attachments.isEmpty || !fileAttachments.isEmpty || !workspaceContext.isEmpty else { return }
 
         let resolvedSelection = detail?.modelSelection ?? fallbackModelSelection
         guard let modelSelection = resolvedSelection else {
@@ -93,8 +105,12 @@ final class ThreadStore {
         do {
             try await client.dispatchTurnStart(
                 threadId: threadId,
-                text: text,
+                text: cleanText,
                 attachments: attachments,
+                fileAttachments: fileAttachments,
+                workspaceContext: workspaceContext,
+                followUpMode: followUpMode,
+                freshContext: freshContext,
                 modelSelection: modelSelection,
                 runtimeMode: detail?.runtimeMode ?? .fullAccess,
                 interactionMode: detail?.interactionMode ?? .default
@@ -143,8 +159,73 @@ final class ThreadStore {
         }
     }
 
+    func respondSecretRequest(_ request: PendingSecretRequest,
+                              singleSecret: String? = nil,
+                              fieldValues: [String: String]? = nil,
+                              decline: Bool = false) async {
+        guard let client else { return }
+        await MainActor.run {
+            self.pendingSecretRequests.removeAll { $0.turnItemId == request.turnItemId }
+        }
+        do {
+            try await client.answerSecretRequest(
+                threadId: threadId,
+                turnItemId: request.turnItemId,
+                singleSecret: singleSecret,
+                fieldValues: fieldValues,
+                decline: decline
+            )
+        } catch {
+            await MainActor.run { self.lastError = ChineseLocalization.errorDescription(error) }
+        }
+    }
+
+    func cancelQueuedRun(_ runId: String) async {
+        guard let client else { return }
+        do {
+            try await client.cancelQueuedRun(threadId: threadId, runId: runId)
+        } catch {
+            await MainActor.run { self.lastError = ChineseLocalization.errorDescription(error) }
+        }
+    }
+
+    func promoteQueuedRunToSteer(_ runId: String) async {
+        guard let client else { return }
+        let activeId = session?.activeTurnId?.rawValue ?? detail?.latestTurn?.turnId.rawValue
+        guard let activeId else { return }
+        do {
+            try await client.promoteQueuedRunToSteer(threadId: threadId, queuedRunId: runId, targetRunId: activeId)
+        } catch {
+            await MainActor.run { self.lastError = ChineseLocalization.errorDescription(error) }
+        }
+    }
+
+    func editQueuedRun(_ runId: String, newText: String) async {
+        guard let client else { return }
+        do {
+            try await client.editQueuedRun(threadId: threadId, runId: runId, text: newText)
+        } catch {
+            await MainActor.run { self.lastError = ChineseLocalization.errorDescription(error) }
+        }
+    }
+
+    func stopSubagent(_ subagentId: String) async {
+        guard let client else { return }
+        do {
+            try await client.stopSubagent(threadId: threadId, subagentId: subagentId)
+        } catch {
+            await MainActor.run { self.lastError = ChineseLocalization.errorDescription(error) }
+        }
+    }
+
     func setInteractionMode(_ mode: ProviderInteractionMode) async {
         guard let client, detail?.interactionMode != mode else { return }
+        await MainActor.run {
+            if var d = self.detail {
+                d.interactionMode = mode
+                self.detail = d
+            }
+        }
         do {
             try await client.setInteractionMode(threadId: threadId, mode: mode)
         } catch {
@@ -154,6 +235,12 @@ final class ThreadStore {
 
     func setRuntimeMode(_ mode: RuntimeMode) async {
         guard let client, detail?.runtimeMode != mode else { return }
+        await MainActor.run {
+            if var d = self.detail {
+                d.runtimeMode = mode
+                self.detail = d
+            }
+        }
         do {
             try await client.setRuntimeMode(threadId: threadId, mode: mode)
         } catch {
@@ -202,6 +289,9 @@ final class ThreadStore {
             self.session = detail.session
             self.proposedPlans = detail.proposedPlans
             self.activities = detail.activities
+            self.queuedRuns = detail.queuedRuns
+            self.subagents = detail.subagents
+            self.pendingSecretRequests = detail.pendingSecretRequests
             recomputePending()
         case .event(let event):
             apply(event)
@@ -291,10 +381,6 @@ final class ThreadStore {
         let id = MessageID(rawValue: messageIdRaw)
         let attachments = attachmentsFromMessagePayload(fields)
 
-        // Mirror the desktop store semantics: when an existing message
-        // receives a streaming event, the payload's text field is the new
-        // delta to append. The completion event arrives with streaming=false
-        // and text="" — keep the existing accumulated text in that case.
         if let i = messages.firstIndex(where: { $0.id == id }) {
             if streaming {
                 messages[i].text += payloadText
@@ -316,7 +402,6 @@ final class ThreadStore {
         }
     }
 
-    /// Merges top-level event payload with nested `message` object when present.
     private func mergedThreadMessageFields(_ event: ThreadEvent) -> [String: Any] {
         var m = event.payload
         if let inner = event.payload["message"] as? [String: Any] {
