@@ -564,14 +564,11 @@ struct NewThreadView: View {
         var loaded: [LocalAttachment] = []
         for item in items {
             guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
-            let mime = item.supportedContentTypes.first?.preferredMIMEType ?? "image/jpeg"
-            let name = "image-\(UUID().uuidString.prefix(6)).\(mime.split(separator: "/").last ?? "jpg")"
-            let dataUrl = "data:\(mime);base64,\(data.base64EncodedString())"
-            let upload = UploadImage(name: String(name),
-                                     mimeType: mime,
-                                     sizeBytes: data.count,
-                                     dataURL: dataUrl)
-            loaded.append(LocalAttachment(upload: upload, preview: data))
+            let suggestedMIME = item.supportedContentTypes.first?.preferredMIMEType
+            guard let normalized = LocalAttachment.makeNormalized(from: data, suggestedMIME: suggestedMIME) else {
+                continue
+            }
+            loaded.append(normalized)
             if loaded.count >= maxAttachments { break }
         }
         await MainActor.run {

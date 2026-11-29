@@ -77,23 +77,186 @@ extension T3Client {
         )
     }
 
-    func createWorkspaceMediaURL(threadId: ThreadID, relativePath: String) async throws -> URL {
-        let payload: [String: Any] = [
-            "resource": [
-                "_tag": "media-file",
-                "threadId": threadId.rawValue,
-                "path": relativePath
-            ]
-        ]
+    func createAssetURL(resource: [String: Any]) async throws -> URL {
+        let payload: [String: Any] = ["resource": resource]
         guard let dict = try await requestRaw(method: "assets.createUrl", payload: payload) as? [String: Any],
               let rel = dict["relativeUrl"] as? String else {
-            throw T3Error.requestFailed("无法生成媒体文件访问链接。")
+            throw T3Error.requestFailed("无法生成媒体资源访问链接。")
         }
         let cfg = await connection.currentConfig()
         guard let url = URL(string: rel, relativeTo: cfg.serverURL)?.absoluteURL else {
-            throw T3Error.requestFailed("媒体文件 URL 无效。")
+            throw T3Error.requestFailed("媒体资源 URL 无效。")
         }
         return url
+    }
+
+    func createWorkspaceMediaURL(threadId: ThreadID, relativePath: String) async throws -> URL {
+        try await createAssetURL(resource: [
+            "_tag": "media-file",
+            "threadId": threadId.rawValue,
+            "path": relativePath
+        ])
+    }
+
+    func downloadAssetBytes(from url: URL, includeBearerAuth: Bool = false) async throws -> Data {
+        let cfg = await connection.currentConfig()
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 45
+        req.setValue("T3Code-iOS/2.4.0", forHTTPHeaderField: "User-Agent")
+        if includeBearerAuth,
+           url.host?.lowercased() == cfg.serverURL.host?.lowercased(),
+           let token = cfg.bearerToken, !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        let (data, response) = try await URLSession.shared.data(for: req)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw T3Error.requestFailed("图片加载失败（HTTP \(http.statusCode)）。")
+        }
+        guard !data.isEmpty else {
+            throw T3Error.requestFailed("图片内容为空。")
+        }
+        return data
+    }
+
+    /// Resolves and downloads a chat message attachment (`_tag: "attachment"` via `assets.createUrl`, with inline & legacy fallbacks).
+    func fetchChatAttachmentData(_ attachment: ChatImageAttachment) async throws -> Data {
+        if let cached = LocalUploadedImageCache.shared.data(for: attachment.id) {
+            return cached
+        }
+        if let dataUrl = attachment.dataUrl, let inlineData = Self.decodeDataURLBytes(dataUrl) {
+            return inlineData
+        }
+        let cfg = await connection.currentConfig()
+        if let rawURL = attachment.url?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawURL.isEmpty,
+           let resolved = URL(string: rawURL, relativeTo: cfg.serverURL)?.absoluteURL {
+            let needsAuth = !resolved.path.hasPrefix("/api/assets/")
+            if let data = try? await downloadAssetBytes(from: resolved, includeBearerAuth: needsAuth) {
+                return data
+            }
+        }
+
+        var resource: [String: Any] = [
+            "_tag": "attachment",
+            "attachmentId": attachment.id,
+            "disposition": "inline"
+        ]
+        let cleanName = attachment.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanName.isEmpty {
+            resource["fileName"] = String(cleanName.prefix(255))
+        }
+        let cleanMime = attachment.mimeType.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanMime.isEmpty {
+            resource["mimeType"] = String(cleanMime.prefix(100))
+        }
+
+        do {
+            let signedURL = try await createAssetURL(resource: resource)
+            return try await downloadAssetBytes(from: signedURL, includeBearerAuth: false)
+        } catch {
+            // Fallback for older v1 servers serving `/attachments/<id>` with Bearer auth
+            if let legacyURL = URL(string: "/attachments/\(attachment.id)", relativeTo: cfg.serverURL)?.absoluteURL,
+               let legacyData = try? await downloadAssetBytes(from: legacyURL, includeBearerAuth: true) {
+                return legacyData
+            }
+            throw error
+        }
+    }
+
+    /// Resolves and downloads an inline Markdown image (`data:`, `http(s):`, `/api/assets/`, `media-file`, or `draft-workspace-file`).
+    func fetchMarkdownImageData(rawSource: String,
+                                threadId: ThreadID?,
+                                workspaceRoot: String?) async throws -> (data: Data, isSVG: Bool) {
+        let trimmed = rawSource.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+
+        if lower.hasPrefix("data:image/") {
+            let isSVG = lower.hasPrefix("data:image/svg+xml")
+            if let commaIdx = trimmed.firstIndex(of: ",") {
+                let meta = String(trimmed[..<commaIdx]).lowercased()
+                let body = String(trimmed[trimmed.index(after: commaIdx)...])
+                if meta.contains(";base64"), let data = Data(base64Encoded: body, options: .ignoreUnknownCharacters) {
+                    return (data, isSVG)
+                }
+                let decoded = body.removingPercentEncoding ?? body
+                if let data = decoded.data(using: .utf8) {
+                    return (data, isSVG)
+                }
+            }
+            throw T3Error.requestFailed("内联图片数据无效。")
+        }
+
+        let cfg = await connection.currentConfig()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            guard let url = URL(string: trimmed) else {
+                throw T3Error.requestFailed("图片链接无效。")
+            }
+            let needsAuth = url.host?.lowercased() == cfg.serverURL.host?.lowercased() && !url.path.hasPrefix("/api/assets/")
+            let data = try await downloadAssetBytes(from: url, includeBearerAuth: needsAuth)
+            let isSVG = url.pathExtension.lowercased() == "svg" || Self.looksLikeSVG(data)
+            return (data, isSVG)
+        }
+
+        if lower.hasPrefix("/api/assets/") || lower.hasPrefix("/attachments/") {
+            guard let url = URL(string: trimmed, relativeTo: cfg.serverURL)?.absoluteURL else {
+                throw T3Error.requestFailed("服务器图片路径无效。")
+            }
+            let needsAuth = lower.hasPrefix("/attachments/")
+            let data = try await downloadAssetBytes(from: url, includeBearerAuth: needsAuth)
+            let isSVG = url.pathExtension.lowercased() == "svg" || Self.looksLikeSVG(data)
+            return (data, isSVG)
+        }
+
+        guard let normalizedPath = MarkdownImageExtractor.normalizeWorkspacePath(trimmed) else {
+            throw T3Error.requestFailed("不支持的图片路径格式。")
+        }
+        let pathIsSVG = normalizedPath.lowercased().hasSuffix(".svg")
+
+        if let threadId {
+            if let signedURL = try? await createAssetURL(resource: [
+                "_tag": "media-file",
+                "threadId": threadId.rawValue,
+                "path": String(normalizedPath.prefix(1024))
+            ]) {
+                let data = try await downloadAssetBytes(from: signedURL, includeBearerAuth: false)
+                return (data, pathIsSVG || Self.looksLikeSVG(data))
+            }
+        }
+
+        if let workspaceRoot, !workspaceRoot.isEmpty {
+            let relPath: String
+            if normalizedPath.hasPrefix(workspaceRoot + "/") {
+                relPath = String(normalizedPath.dropFirst(workspaceRoot.count + 1))
+            } else {
+                relPath = normalizedPath
+            }
+            let signedURL = try await createAssetURL(resource: [
+                "_tag": "draft-workspace-file",
+                "cwd": String(workspaceRoot.prefix(1024)),
+                "path": String(relPath.prefix(1024))
+            ])
+            let data = try await downloadAssetBytes(from: signedURL, includeBearerAuth: false)
+            return (data, pathIsSVG || Self.looksLikeSVG(data))
+        }
+
+        throw T3Error.requestFailed("无法访问工作区图片文件。")
+    }
+
+    func fetchToolOutputImageData(threadId: ThreadID, itemId: String, index: Int) async throws -> Data {
+        let signedURL = try await createAssetURL(resource: [
+            "_tag": "tool-output-image",
+            "threadId": threadId.rawValue,
+            "itemId": itemId,
+            "index": max(0, index)
+        ])
+        return try await downloadAssetBytes(from: signedURL, includeBearerAuth: false)
+    }
+
+    private nonisolated static func looksLikeSVG(_ data: Data) -> Bool {
+        guard let prefixStr = String(data: data.prefix(256), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() else { return false }
+        return prefixStr.hasPrefix("<svg") || (prefixStr.hasPrefix("<?xml") && prefixStr.contains("<svg"))
     }
 
     func browseFilesystem(path: String? = nil) async throws -> (currentPath: String, parentPath: String?, entries: [FilesystemEntry]) {
@@ -909,5 +1072,32 @@ extension T3Client {
             lastRunError: d["lastRunError"] as? String,
             runCount: (d["runCount"] as? Int) ?? 0
         )
+    }
+}
+
+final class LocalUploadedImageCache: @unchecked Sendable {
+    static let shared = LocalUploadedImageCache()
+    private let lock = NSLock()
+    private var storage: [String: Data] = [:]
+    private var order: [String] = []
+    private let maxEntries = 36
+
+    func store(_ data: Data, for attachmentId: String) {
+        guard !attachmentId.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        storage[attachmentId] = data
+        order.removeAll { $0 == attachmentId }
+        order.append(attachmentId)
+        while order.count > maxEntries {
+            let evicted = order.removeFirst()
+            storage.removeValue(forKey: evicted)
+        }
+    }
+
+    func data(for attachmentId: String) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage[attachmentId]
     }
 }

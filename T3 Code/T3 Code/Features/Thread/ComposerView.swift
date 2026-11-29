@@ -538,14 +538,11 @@ struct ComposerView: View {
         var loaded: [LocalAttachment] = []
         for item in items {
             guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
-            let mime = item.supportedContentTypes.first?.preferredMIMEType ?? "image/jpeg"
-            let name = "image-\(UUID().uuidString.prefix(6)).\(mime.split(separator: "/").last ?? "jpg")"
-            let dataUrl = "data:\(mime);base64,\(data.base64EncodedString())"
-            let upload = UploadImage(name: String(name),
-                                     mimeType: mime,
-                                     sizeBytes: data.count,
-                                     dataURL: dataUrl)
-            loaded.append(LocalAttachment(upload: upload, preview: data))
+            let suggestedMIME = item.supportedContentTypes.first?.preferredMIMEType
+            guard let normalized = LocalAttachment.makeNormalized(from: data, suggestedMIME: suggestedMIME) else {
+                continue
+            }
+            loaded.append(normalized)
             if loaded.count >= maxAttachments { break }
         }
         await MainActor.run {
@@ -572,6 +569,54 @@ struct LocalAttachment: Identifiable, Equatable {
 
     static func == (lhs: LocalAttachment, rhs: LocalAttachment) -> Bool {
         lhs.id == rhs.id && lhs.preview == rhs.preview
+    }
+
+    /// Ensures picked iPhone photos (including `image/heic` and oversized photos) conform to server supported MIME types (`image/jpeg`, `image/png`, `image/gif`, `image/webp`) and <= 9.5 MB cap.
+    nonisolated static func makeNormalized(from rawData: Data, suggestedMIME: String?) -> LocalAttachment? {
+        let maxBytes = 9_500_000
+        let supported: Set<String> = ["image/jpeg", "image/png", "image/gif", "image/webp"]
+        let lowerMIME = (suggestedMIME ?? "").lowercased()
+
+        if supported.contains(lowerMIME), rawData.count <= maxBytes, !rawData.isEmpty {
+            let ext: String
+            switch lowerMIME {
+            case "image/png": ext = "png"
+            case "image/gif": ext = "gif"
+            case "image/webp": ext = "webp"
+            default: ext = "jpg"
+            }
+            let name = "image-\(UUID().uuidString.prefix(6)).\(ext)"
+            let dataUrl = "data:\(lowerMIME);base64,\(rawData.base64EncodedString())"
+            let upload = UploadImage(name: name, mimeType: lowerMIME, sizeBytes: rawData.count, dataURL: dataUrl)
+            return LocalAttachment(upload: upload, preview: rawData)
+        }
+
+        guard var uiImage = UIImage(data: rawData) else { return nil }
+        let maxDimension: CGFloat = 2400
+        let biggest = max(uiImage.size.width, uiImage.size.height)
+        if biggest > maxDimension {
+            let ratio = maxDimension / biggest
+            let newSize = CGSize(width: floor(uiImage.size.width * ratio), height: floor(uiImage.size.height * ratio))
+            let format = UIGraphicsImageRendererFormat.default()
+            format.scale = 1.0
+            uiImage = UIGraphicsImageRenderer(size: newSize, format: format).image { _ in
+                uiImage.draw(in: CGRect(origin: .zero, size: newSize))
+            }
+        }
+
+        var quality: CGFloat = 0.86
+        var jpegData = uiImage.jpegData(compressionQuality: quality)
+        while let current = jpegData, current.count > maxBytes, quality > 0.4 {
+            quality -= 0.15
+            jpegData = uiImage.jpegData(compressionQuality: quality)
+        }
+        guard let finalData = jpegData, !finalData.isEmpty, finalData.count <= 10 * 1024 * 1024 else {
+            return nil
+        }
+        let name = "image-\(UUID().uuidString.prefix(6)).jpg"
+        let dataUrl = "data:image/jpeg;base64,\(finalData.base64EncodedString())"
+        let upload = UploadImage(name: name, mimeType: "image/jpeg", sizeBytes: finalData.count, dataURL: dataUrl)
+        return LocalAttachment(upload: upload, preview: finalData)
     }
 }
 

@@ -28,6 +28,9 @@ struct RenderableActivity: Identifiable, Hashable, Sendable {
     /// True when the activity is still in progress (`tool.updated`,
     /// `task.progress`) so the row can render a spinner.
     let isInProgress: Bool
+    let toolOutputThreadId: String?
+    let toolOutputItemId: String?
+    let toolOutputImageCount: Int
 
     /// Returns nil if the activity should not be rendered inline (handled by
     /// dedicated cards or considered noise).
@@ -56,6 +59,10 @@ struct RenderableActivity: Identifiable, Hashable, Sendable {
                             hasFiles: !files.isEmpty)
         let tone = pickTone(activity: activity)
         let inProgress = activity.kind == "tool.updated" || activity.kind == "task.progress"
+        let itemDict = payload?["data"].objectValue?["item"].objectValue
+        let imgCount = itemDict?["toolOutputImageCount"].intValue ?? 0
+        let imgItemId = itemDict?["turnItemId"].stringValue
+        let imgThreadId = itemDict?["threadId"].stringValue
 
         return RenderableActivity(
             id: activity.id,
@@ -67,7 +74,10 @@ struct RenderableActivity: Identifiable, Hashable, Sendable {
             changedFiles: files,
             iconName: icon,
             tone: tone,
-            isInProgress: inProgress
+            isInProgress: inProgress,
+            toolOutputThreadId: imgThreadId,
+            toolOutputItemId: imgItemId,
+            toolOutputImageCount: imgCount
         )
     }
 
@@ -118,7 +128,10 @@ struct RenderableActivity: Identifiable, Hashable, Sendable {
             changedFiles: files,
             iconName: next.iconName,
             tone: next.tone,
-            isInProgress: next.isInProgress
+            isInProgress: next.isInProgress,
+            toolOutputThreadId: next.toolOutputThreadId ?? previous.toolOutputThreadId,
+            toolOutputItemId: next.toolOutputItemId ?? previous.toolOutputItemId,
+            toolOutputImageCount: max(previous.toolOutputImageCount, next.toolOutputImageCount)
         )
     }
 

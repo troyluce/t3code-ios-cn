@@ -230,6 +230,10 @@ extension Optional where Wrapped == AnyCodable {
         return value
     }
 
+    var intValue: Int? {
+        doubleValue.map(Int.init)
+    }
+
     var boolValue: Bool? {
         guard let wrapped = self, case let .bool(value) = wrapped.value else { return nil }
         return value

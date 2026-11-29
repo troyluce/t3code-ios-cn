@@ -933,3 +933,176 @@ struct ScheduledTaskModel: Identifiable, Hashable, Sendable {
         }
     }
 }
+
+// MARK: - Markdown Image Extraction & Path Normalization
+
+struct MarkdownImageDescriptor: Identifiable, Hashable, Sendable {
+    let alt: String
+    let rawSource: String
+
+    var id: String { "\(alt)|\(rawSource)" }
+}
+
+nonisolated enum MarkdownImageExtractor {
+    /// Parses a standalone Markdown image line (`![alt](src)` or `[![alt](src)](href)`).
+    static func parseStandaloneLine(_ trimmed: String) -> MarkdownImageDescriptor? {
+        let extracted = extractAll(from: trimmed)
+        guard extracted.count == 1 else { return nil }
+        let remainder = stripImageTokens(from: trimmed)
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "[]()")))
+        return remainder.isEmpty ? extracted[0] : nil
+    }
+
+    /// Extracts all Markdown image occurrences `![alt](src)` from arbitrary Markdown text.
+    static func extractAll(from text: String) -> [MarkdownImageDescriptor] {
+        guard text.contains("![") else { return [] }
+        var results: [MarkdownImageDescriptor] = []
+        var seen: Set<String> = []
+        var index = text.startIndex
+
+        while index < text.endIndex {
+            guard let bangRange = text.range(of: "![", range: index..<text.endIndex) else { break }
+            // Ensure not escaped `\![`
+            if bangRange.lowerBound > text.startIndex {
+                let prev = text[text.index(before: bangRange.lowerBound)]
+                if prev == "\\" {
+                    index = bangRange.upperBound
+                    continue
+                }
+            }
+            guard let parsed = consumeImage(in: text, from: bangRange.lowerBound) else {
+                index = bangRange.upperBound
+                continue
+            }
+            if !parsed.descriptor.rawSource.isEmpty, seen.insert(parsed.descriptor.id).inserted {
+                results.append(parsed.descriptor)
+            }
+            index = parsed.nextIndex
+        }
+        return results
+    }
+
+    /// Removes `![alt](src)` tokens from inline text so `AttributedString(markdown:)` does not render broken image alt text twice.
+    static func stripImageTokens(from text: String) -> String {
+        guard text.contains("![") else { return text }
+        var output = ""
+        var index = text.startIndex
+        while index < text.endIndex {
+            guard let bangRange = text.range(of: "![", range: index..<text.endIndex) else {
+                output.append(contentsOf: text[index..<text.endIndex])
+                break
+            }
+            if bangRange.lowerBound > text.startIndex, text[text.index(before: bangRange.lowerBound)] == "\\" {
+                output.append(contentsOf: text[index..<bangRange.upperBound])
+                index = bangRange.upperBound
+                continue
+            }
+            output.append(contentsOf: text[index..<bangRange.lowerBound])
+            if let parsed = consumeImage(in: text, from: bangRange.lowerBound) {
+                index = parsed.nextIndex
+            } else {
+                output.append("![")
+                index = bangRange.upperBound
+            }
+        }
+        return output
+    }
+
+    /// Normalizes a Markdown image `src` into a host/workspace file path when it is not an external HTTP/data/server-asset URL.
+    static func normalizeWorkspacePath(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://")
+            || lower.hasPrefix("https://")
+            || lower.hasPrefix("data:")
+            || lower.hasPrefix("/api/assets/")
+            || lower.hasPrefix("/attachments/") {
+            return nil
+        }
+
+        // Strip fragment / query
+        var clean = trimmed
+        if let hashIdx = clean.firstIndex(of: "#") {
+            clean = String(clean[..<hashIdx])
+        }
+        if let queryIdx = clean.firstIndex(of: "?") {
+            clean = String(clean[..<queryIdx])
+        }
+
+        if lower.hasPrefix("file://") {
+            if let fileURL = URL(string: clean), fileURL.isFileURL, !fileURL.path.isEmpty {
+                return fileURL.path
+            }
+            let dropped = String(clean.dropFirst("file://".count))
+            return dropped.removingPercentEncoding ?? dropped
+        }
+
+        var decoded = clean.removingPercentEncoding ?? clean
+        while decoded.hasPrefix("./") {
+            decoded = String(decoded.dropFirst(2))
+        }
+        return decoded.isEmpty ? nil : decoded
+    }
+
+    private static func consumeImage(in text: String, from start: String.Index) -> (descriptor: MarkdownImageDescriptor, nextIndex: String.Index)? {
+        let altStart = text.index(start, offsetBy: 2)
+        var cursor = altStart
+        var bracketDepth = 1
+        while cursor < text.endIndex && bracketDepth > 0 {
+            let ch = text[cursor]
+            if ch == "\\" {
+                cursor = text.index(after: cursor)
+                if cursor < text.endIndex { cursor = text.index(after: cursor) }
+                continue
+            }
+            if ch == "[" { bracketDepth += 1 }
+            else if ch == "]" { bracketDepth -= 1 }
+            if bracketDepth > 0 {
+                cursor = text.index(after: cursor)
+            }
+        }
+        guard bracketDepth == 0, cursor < text.endIndex else { return nil }
+        let alt = String(text[altStart..<cursor]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let afterCloseBracket = text.index(after: cursor)
+        guard afterCloseBracket < text.endIndex, text[afterCloseBracket] == "(" else { return nil }
+
+        let rawInsideStart = text.index(after: afterCloseBracket)
+        var pCursor = rawInsideStart
+        if pCursor < text.endIndex && text[pCursor] == "<" {
+            let angleStart = text.index(after: pCursor)
+            guard let angleEnd = text[angleStart..<text.endIndex].firstIndex(of: ">") else { return nil }
+            let src = String(text[angleStart..<angleEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
+            var closeParen = text.index(after: angleEnd)
+            while closeParen < text.endIndex && text[closeParen] != ")" {
+                closeParen = text.index(after: closeParen)
+            }
+            guard closeParen < text.endIndex else { return nil }
+            return (MarkdownImageDescriptor(alt: alt, rawSource: src), text.index(after: closeParen))
+        }
+
+        var parenDepth = 1
+        while pCursor < text.endIndex && parenDepth > 0 {
+            let ch = text[pCursor]
+            if ch == "\\" {
+                pCursor = text.index(after: pCursor)
+                if pCursor < text.endIndex { pCursor = text.index(after: pCursor) }
+                continue
+            }
+            if ch == "(" { parenDepth += 1 }
+            else if ch == ")" { parenDepth -= 1 }
+            if parenDepth > 0 {
+                pCursor = text.index(after: pCursor)
+            }
+        }
+        guard parenDepth == 0, pCursor < text.endIndex else { return nil }
+        let inside = String(text[rawInsideStart..<pCursor]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let src: String
+        if let quoteSpace = inside.range(of: #" +["']"#, options: .regularExpression) {
+            src = String(inside[..<quoteSpace.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            src = inside
+        }
+        return (MarkdownImageDescriptor(alt: alt, rawSource: src), text.index(after: pCursor))
+    }
+}

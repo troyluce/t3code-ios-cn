@@ -134,6 +134,10 @@ struct MessageTimelineView: View {
         .shadow(color: .black.opacity(0.14), radius: 6, y: 2)
     }
 
+    private var projectWorkspaceRoot: String? {
+        env.threadList.project(id: threadShell.projectId)?.workspaceRoot
+    }
+
     @ViewBuilder
     private func rowView(_ row: TimelineRow) -> some View {
         switch row {
@@ -144,11 +148,13 @@ struct MessageTimelineView: View {
                 attachments: message.attachments,
                 isStreaming: message.streaming,
                 timestamp: message.createdAt,
+                threadId: threadShell.id,
+                workspaceRoot: projectWorkspaceRoot,
                 onOpenFileReference: onOpenFileReference
             )
             .id(row.id)
         case .activity(let activity):
-            ActivityRow(activity: activity)
+            ActivityRow(activity: activity, threadId: threadShell.id)
                 .id(row.id)
         }
     }

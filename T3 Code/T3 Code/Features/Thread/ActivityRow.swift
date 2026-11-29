@@ -1,4 +1,6 @@
+import Foundation
 import SwiftUI
+import UIKit
 
 /// Compact inline timeline row that renders a single agent activity (tool run,
 /// task progress, file edit) between assistant/user messages.
@@ -7,6 +9,7 @@ import SwiftUI
 /// tap-to-expand for details that would otherwise dominate the timeline.
 struct ActivityRow: View {
     let activity: RenderableActivity
+    var threadId: ThreadID? = nil
     @State private var isExpanded: Bool = false
     @AppStorage("accent") private var accentRaw: String = AppAccent.blue.rawValue
 
@@ -18,6 +21,25 @@ struct ActivityRow: View {
             .buttonStyle(.plain)
             .contentShape(Rectangle())
             .disabled(!hasExpansion)
+
+            if activity.toolOutputImageCount > 0, let itemId = activity.toolOutputItemId {
+                let resolvedThread = threadId ?? activity.toolOutputThreadId.map(ThreadID.init(rawValue:))
+                if let resolvedThread {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: T3Spacing.sm) {
+                            ForEach(0..<activity.toolOutputImageCount, id: \.self) { idx in
+                                ToolOutputImageThumbnail(
+                                    threadId: resolvedThread,
+                                    itemId: itemId,
+                                    index: idx,
+                                    title: activity.title
+                                )
+                            }
+                        }
+                    }
+                    .padding(.top, T3Spacing.sm)
+                }
+            }
 
             if isExpanded {
                 expandedDetail
@@ -199,5 +221,82 @@ struct ActivityRow: View {
         var parts: [String] = [activity.title]
         if let preview = inlinePreview { parts.append(preview) }
         return parts.joined(separator: ", ")
+    }
+}
+
+private struct ToolOutputImageThumbnail: View {
+    @Environment(AppEnvironment.self) private var env: AppEnvironment?
+    let threadId: ThreadID
+    let itemId: String
+    let index: Int
+    let title: String
+
+    @State private var loadedImage: UIImage?
+    @State private var failed: Bool = false
+    @State private var retryCount: Int = 0
+    @State private var showFullScreen: Bool = false
+
+    private var cacheKey: String {
+        "\(env?.activeProfileID ?? "default")|toolimg|\(threadId.rawValue)|\(itemId)|\(index)"
+    }
+
+    var body: some View {
+        Button {
+            if failed {
+                retryCount += 1
+            } else if loadedImage != nil {
+                showFullScreen = true
+            }
+        } label: {
+            if let ui = loadedImage {
+                Image(uiImage: ui)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 168, height: 112)
+                    .clipShape(RoundedRectangle(cornerRadius: T3Radius.sm, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: T3Radius.sm, style: .continuous)
+                            .stroke(T3Color.separator, lineWidth: 0.5)
+                    )
+            } else {
+                RoundedRectangle(cornerRadius: T3Radius.sm, style: .continuous)
+                    .fill(T3Color.surfaceMuted)
+                    .frame(width: 168, height: 112)
+                    .overlay {
+                        if failed {
+                            Text("重试加载截图")
+                                .font(.system(size: 11))
+                                .foregroundStyle(T3Color.textTertiary)
+                        } else {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+            }
+        }
+        .buttonStyle(.plain)
+        .task(id: "\(cacheKey)|\(retryCount)|\(env?.connectionStatus == .connected)") {
+            if let cached = T3ResolvedImageCache.image(for: cacheKey) {
+                loadedImage = cached
+                return
+            }
+            guard let client = env?.client else { return }
+            do {
+                let data = try await client.fetchToolOutputImageData(threadId: threadId, itemId: itemId, index: index)
+                if let ui = UIImage(data: data) {
+                    T3ResolvedImageCache.store(ui, for: cacheKey)
+                    await MainActor.run {
+                        loadedImage = ui
+                        failed = false
+                    }
+                } else {
+                    await MainActor.run { failed = true }
+                }
+            } catch {
+                await MainActor.run { failed = true }
+            }
+        }
+        .sheet(isPresented: $showFullScreen) {
+            T3FullScreenImageViewer(image: loadedImage, title: title)
+        }
     }
 }

@@ -148,16 +148,37 @@ actor T3Client {
                     let imageUploads = rawImageUploads.filter { ($0["dataUrl"] as? String) != nil }
                     let preUploadedFiles = rawImageUploads.filter { ($0["dataUrl"] as? String) == nil }
                     if !imageUploads.isEmpty {
-                        let upload: [String: Any] = [
-                            "threadId": command["threadId"] ?? "",
-                            "messageId": message["messageId"] ?? "",
-                            "attachments": imageUploads
-                        ]
-                        guard let result = try await requestRaw(method: "assets.persistChatAttachments", payload: upload) as? [String: Any],
-                              let stored = result["attachments"] as? [[String: Any]] else {
-                            throw T3Error.requestFailed("上传图片时服务器返回了无效响应。")
+                        var uploadedViaPresigned: [[String: Any]] = []
+                        var failedPresigned = false
+                        for imgDict in imageUploads {
+                            if let uploaded = try? await uploadImageAttachmentDict(imgDict) {
+                                uploadedViaPresigned.append(uploaded)
+                            } else {
+                                failedPresigned = true
+                                break
+                            }
                         }
-                        finalAttachments.append(contentsOf: stored)
+                        if !failedPresigned && uploadedViaPresigned.count == imageUploads.count {
+                            finalAttachments.append(contentsOf: uploadedViaPresigned)
+                        } else {
+                            let upload: [String: Any] = [
+                                "threadId": command["threadId"] ?? "",
+                                "messageId": message["messageId"] ?? "",
+                                "attachments": imageUploads
+                            ]
+                            guard let result = try await requestRaw(method: "assets.persistChatAttachments", payload: upload) as? [String: Any],
+                                  let stored = result["attachments"] as? [[String: Any]] else {
+                                throw T3Error.requestFailed("上传图片时服务器返回了无效响应。")
+                            }
+                            for (idx, item) in stored.enumerated() where idx < imageUploads.count {
+                                if let attId = item["id"] as? String,
+                                   let dUrl = imageUploads[idx]["dataUrl"] as? String,
+                                   let rawBytes = Self.decodeDataURLBytes(dUrl) {
+                                    LocalUploadedImageCache.shared.store(rawBytes, for: attId)
+                                }
+                            }
+                            finalAttachments.append(contentsOf: stored)
+                        }
                     }
                     finalAttachments.append(contentsOf: preUploadedFiles)
                     message["attachments"] = finalAttachments
@@ -246,6 +267,57 @@ actor T3Client {
             "mimeType": file.mimeType,
             "sizeBytes": file.data.count
         ]
+    }
+
+    func uploadImageAttachmentDict(_ imgDict: [String: Any]) async throws -> [String: Any] {
+        guard let name = imgDict["name"] as? String,
+              let mimeType = imgDict["mimeType"] as? String,
+              let dataUrl = imgDict["dataUrl"] as? String,
+              let data = Self.decodeDataURLBytes(dataUrl),
+              !data.isEmpty else {
+            throw T3Error.requestFailed("图片数据无效。")
+        }
+        let createInput: [String: Any] = [
+            "type": "image",
+            "name": name,
+            "mimeType": mimeType,
+            "sizeBytes": data.count
+        ]
+        guard let result = try await requestRaw(method: "attachments.createUploadUrl", payload: createInput) as? [String: Any],
+              let attachmentId = result["attachmentId"] as? String,
+              let relativeUrl = result["relativeUrl"] as? String else {
+            throw T3Error.requestFailed("创建图片上传地址失败。")
+        }
+        let cfg = await connection.currentConfig()
+        guard let uploadURL = URL(string: relativeUrl, relativeTo: cfg.serverURL)?.absoluteURL else {
+            throw T3Error.requestFailed("图片上传 URL 无效。")
+        }
+        var req = URLRequest(url: uploadURL)
+        req.httpMethod = "POST"
+        req.setValue(mimeType, forHTTPHeaderField: "Content-Type")
+        if let token = cfg.bearerToken, !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        let (_, response) = try await URLSession.shared.upload(for: req, from: data)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw T3Error.requestFailed("上传图片失败（HTTP \(http.statusCode)）。")
+        }
+        LocalUploadedImageCache.shared.store(data, for: attachmentId)
+        return [
+            "type": "image",
+            "id": attachmentId,
+            "name": name,
+            "mimeType": mimeType,
+            "sizeBytes": data.count
+        ]
+    }
+
+    nonisolated static func decodeDataURLBytes(_ string: String) -> Data? {
+        if let range = string.range(of: ";base64,", range: string.startIndex..<string.endIndex) {
+            let b64 = String(string[range.upperBound...])
+            return Data(base64Encoded: b64, options: .ignoreUnknownCharacters)
+        }
+        return Data(base64Encoded: string, options: .ignoreUnknownCharacters)
     }
 }
 

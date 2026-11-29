@@ -8,6 +8,8 @@ struct MarkdownText: View {
     var baseFont: Font = T3Typography.body
     var secondaryColor: Color = T3Color.textSecondary
     var inlineCodeBackground: Color = T3Color.surfaceMuted
+    var threadId: ThreadID? = nil
+    var workspaceRoot: String? = nil
     var onOpenFileReference: ((String, Int?) -> Void)? = nil
 
     var body: some View {
@@ -26,10 +28,21 @@ struct MarkdownText: View {
     private func blockView(_ block: Block) -> some View {
         switch block {
         case .paragraph(let text):
+            let inlineImages = MarkdownImageExtractor.extractAll(from: text)
+            let cleaned = inlineImages.isEmpty
+                ? text
+                : MarkdownImageExtractor.stripImageTokens(from: text).trimmingCharacters(in: .whitespacesAndNewlines)
             VStack(alignment: .leading, spacing: 6) {
-                paragraphText(text)
+                if !cleaned.isEmpty {
+                    paragraphText(cleaned)
+                }
+                ForEach(inlineImages) { desc in
+                    T3MarkdownImageView(descriptor: desc, threadId: threadId, workspaceRoot: workspaceRoot)
+                }
                 fileReferenceChips(in: text)
             }
+        case .image(let descriptor):
+            T3MarkdownImageView(descriptor: descriptor, threadId: threadId, workspaceRoot: workspaceRoot)
         case .heading(let level, let text):
             paragraphText(text, font: headingFont(for: level), bold: true)
                 .padding(.top, level <= 2 ? T3Spacing.xs : 0)
@@ -38,26 +51,52 @@ struct MarkdownText: View {
         case .table(let headers, let rows):
             MarkdownTableBlockView(headers: headers, rows: rows)
         case .bullet(let items):
+            let combined = items.map(\.text).joined(separator: "\n")
+            let inlineImages = MarkdownImageExtractor.extractAll(from: combined)
+            let cleanedItems = inlineImages.isEmpty
+                ? items
+                : items.map { ListItem(depth: $0.depth, text: MarkdownImageExtractor.stripImageTokens(from: $0.text)) }
             VStack(alignment: .leading, spacing: 6) {
-                ListBlockView(items: items,
+                ListBlockView(items: cleanedItems,
                               ordered: false,
                               baseFont: baseFont,
                               inlineBackground: inlineCodeBackground)
-                fileReferenceChips(in: items.map(\.text).joined(separator: " "))
+                ForEach(inlineImages) { desc in
+                    T3MarkdownImageView(descriptor: desc, threadId: threadId, workspaceRoot: workspaceRoot)
+                }
+                fileReferenceChips(in: combined)
             }
         case .numbered(let items):
+            let combined = items.map(\.text).joined(separator: "\n")
+            let inlineImages = MarkdownImageExtractor.extractAll(from: combined)
+            let cleanedItems = inlineImages.isEmpty
+                ? items
+                : items.map { ListItem(depth: $0.depth, text: MarkdownImageExtractor.stripImageTokens(from: $0.text)) }
             VStack(alignment: .leading, spacing: 6) {
-                ListBlockView(items: items,
+                ListBlockView(items: cleanedItems,
                               ordered: true,
                               baseFont: baseFont,
                               inlineBackground: inlineCodeBackground)
-                fileReferenceChips(in: items.map(\.text).joined(separator: " "))
+                ForEach(inlineImages) { desc in
+                    T3MarkdownImageView(descriptor: desc, threadId: threadId, workspaceRoot: workspaceRoot)
+                }
+                fileReferenceChips(in: combined)
             }
         case .quote(let lines):
-            QuoteBlockView(lines: lines,
-                           baseFont: baseFont,
-                           inlineBackground: inlineCodeBackground,
-                           textColor: secondaryColor)
+            let combined = lines.joined(separator: "\n")
+            let inlineImages = MarkdownImageExtractor.extractAll(from: combined)
+            let cleanedLines = inlineImages.isEmpty
+                ? lines
+                : lines.map { MarkdownImageExtractor.stripImageTokens(from: $0) }
+            VStack(alignment: .leading, spacing: 6) {
+                QuoteBlockView(lines: cleanedLines,
+                               baseFont: baseFont,
+                               inlineBackground: inlineCodeBackground,
+                               textColor: secondaryColor)
+                ForEach(inlineImages) { desc in
+                    T3MarkdownImageView(descriptor: desc, threadId: threadId, workspaceRoot: workspaceRoot)
+                }
+            }
         case .divider:
             Rectangle()
                 .fill(T3Color.separator)
@@ -120,6 +159,7 @@ struct MarkdownText: View {
 
     enum Block {
         case paragraph(String)
+        case image(MarkdownImageDescriptor)
         case heading(Int, String)
         case code(String, String?)
         case table([String], [[String]])
@@ -132,6 +172,192 @@ struct MarkdownText: View {
     struct ListItem {
         let depth: Int
         let text: String
+    }
+}
+
+// MARK: - Markdown Embedded Image View (`![alt](src)` via `assets.createUrl` / HTTP / Data URI)
+
+private struct T3MarkdownImageView: View {
+    @Environment(AppEnvironment.self) private var env: AppEnvironment?
+    let descriptor: MarkdownImageDescriptor
+    let threadId: ThreadID?
+    let workspaceRoot: String?
+
+    @State private var loadedImage: UIImage?
+    @State private var svgMarkup: String?
+    @State private var isLoading: Bool = false
+    @State private var failed: Bool = false
+    @State private var retryToken: Int = 0
+    @State private var showFullScreen: Bool = false
+
+    private var cacheKey: String {
+        "\(env?.activeProfileID ?? "default")|mdimg|\(threadId?.rawValue ?? "")|\(workspaceRoot ?? "")|\(descriptor.rawSource)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                if failed {
+                    retryToken += 1
+                } else if loadedImage != nil || svgMarkup != nil {
+                    showFullScreen = true
+                }
+            } label: {
+                imageSurface
+            }
+            .buttonStyle(.plain)
+
+            if !descriptor.alt.isEmpty {
+                Text(descriptor.alt)
+                    .font(T3Typography.caption)
+                    .foregroundStyle(T3Color.textTertiary)
+                    .lineLimit(2)
+            }
+        }
+        .task(id: "\(cacheKey)|\(retryToken)|\(env?.connectionStatus == .connected)") {
+            await resolveAndLoad()
+        }
+        .sheet(isPresented: $showFullScreen) {
+            T3FullScreenImageViewer(
+                image: loadedImage,
+                svgMarkup: svgMarkup,
+                title: descriptor.alt.isEmpty ? ((descriptor.rawSource as NSString).lastPathComponent) : descriptor.alt
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var imageSurface: some View {
+        if let ui = loadedImage {
+            let ratio = max(0.25, min(4.0, ui.size.width / max(1, ui.size.height)))
+            Image(uiImage: ui)
+                .resizable()
+                .aspectRatio(ratio, contentMode: .fit)
+                .frame(maxWidth: 320, maxHeight: 340, alignment: .leading)
+                .clipShape(RoundedRectangle(cornerRadius: T3Radius.md, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: T3Radius.md, style: .continuous)
+                        .stroke(T3Color.separator, lineWidth: 0.5)
+                )
+        } else if let svg = svgMarkup {
+            InlineHTMLWebView(html: wrappedSVG(svg))
+                .allowsHitTesting(false)
+                .frame(maxWidth: 320, minHeight: 160, maxHeight: 240)
+                .background(T3Color.codeSurface)
+                .clipShape(RoundedRectangle(cornerRadius: T3Radius.md, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: T3Radius.md, style: .continuous)
+                        .stroke(T3Color.separator, lineWidth: 0.5)
+                )
+        } else {
+            RoundedRectangle(cornerRadius: T3Radius.md, style: .continuous)
+                .fill(T3Color.codeSurface)
+                .frame(maxWidth: 280)
+                .frame(height: 150)
+                .overlay {
+                    if isLoading {
+                        VStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("正在加载图片…")
+                                .font(.system(size: 11))
+                                .foregroundStyle(T3Color.textTertiary)
+                        }
+                    } else if failed {
+                        VStack(spacing: 4) {
+                            Image(systemName: "photo.badge.exclamationmark")
+                                .font(.system(size: 20))
+                                .foregroundStyle(T3Color.textSecondary)
+                            Text("图片暂不可用 · 轻点重试")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(T3Color.textTertiary)
+                        }
+                    } else {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+                .overlay(
+                    RoundedRectangle(cornerRadius: T3Radius.md, style: .continuous)
+                        .stroke(T3Color.separator, lineWidth: 0.5)
+                )
+        }
+    }
+
+    private func resolveAndLoad() async {
+        if let cached = T3ResolvedImageCache.image(for: cacheKey) {
+            await MainActor.run {
+                loadedImage = cached
+                failed = false
+            }
+            return
+        }
+
+        // Direct external HTTP(S) or data URI can load even without an active T3Client
+        if env?.client == nil {
+            let trimmed = descriptor.rawSource.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.lowercased().hasPrefix("data:image/"),
+               let data = T3Client.decodeDataURLBytes(trimmed),
+               let ui = UIImage(data: data) {
+                T3ResolvedImageCache.store(ui, for: cacheKey)
+                await MainActor.run { loadedImage = ui }
+                return
+            }
+            if (trimmed.lowercased().hasPrefix("https://") || trimmed.lowercased().hasPrefix("http://")),
+               let url = URL(string: trimmed),
+               let (data, _) = try? await URLSession.shared.data(from: url),
+               let ui = UIImage(data: data) {
+                T3ResolvedImageCache.store(ui, for: cacheKey)
+                await MainActor.run { loadedImage = ui }
+                return
+            }
+            return
+        }
+
+        guard let client = env?.client else { return }
+        await MainActor.run {
+            isLoading = true
+            failed = false
+        }
+        do {
+            let result = try await client.fetchMarkdownImageData(
+                rawSource: descriptor.rawSource,
+                threadId: threadId,
+                workspaceRoot: workspaceRoot
+            )
+            if result.isSVG, let xml = String(data: result.data, encoding: .utf8) {
+                await MainActor.run {
+                    svgMarkup = xml
+                    isLoading = false
+                }
+            } else if let ui = UIImage(data: result.data) {
+                T3ResolvedImageCache.store(ui, for: cacheKey)
+                await MainActor.run {
+                    loadedImage = ui
+                    isLoading = false
+                }
+            } else {
+                await MainActor.run {
+                    failed = true
+                    isLoading = false
+                }
+            }
+        } catch {
+            await MainActor.run {
+                failed = true
+                isLoading = false
+            }
+        }
+    }
+
+    private func wrappedSVG(_ svg: String) -> String {
+        """
+        <!doctype html>
+        <html>
+        <head><meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <style>html,body{margin:0;padding:8px;box-sizing:border-box;width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:transparent;overflow:hidden;}svg{max-width:100%;max-height:100%;width:auto;height:auto;}</style>
+        </head>
+        <body>\(svg)</body>
+        </html>
+        """
     }
 }
 
@@ -475,6 +701,12 @@ private enum MarkdownBlockParser {
                 continue
             }
 
+            if let standaloneImage = MarkdownImageExtractor.parseStandaloneLine(trimmed) {
+                blocks.append(.image(standaloneImage))
+                i += 1
+                continue
+            }
+
             if trimmed.hasPrefix(">") {
                 var quoteLines: [String] = []
                 while i < lines.count {
@@ -519,6 +751,7 @@ private enum MarkdownBlockParser {
                 if lineTrimmed.hasPrefix("```") { break }
                 if consumeTable(lines: lines, start: i) != nil { break }
                 if isHorizontalRule(lineTrimmed) { break }
+                if MarkdownImageExtractor.parseStandaloneLine(lineTrimmed) != nil { break }
                 if parseHeading(lineTrimmed) != nil { break }
                 if lineTrimmed.hasPrefix(">") { break }
                 if listKind(for: raw) != nil { break }

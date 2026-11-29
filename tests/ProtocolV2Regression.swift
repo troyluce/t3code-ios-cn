@@ -224,6 +224,43 @@ struct ProtocolV2Regression {
         let ansiSample = "\u{001B}[32mCompiling...\u{001B}[0m\r\u{001B}[1;34mBuild succeeded\u{001B}[0m\nDone"
         let cleanTerminal = ANSITextSanitizer.renderPlainText(ansiSample)
         precondition(cleanTerminal == "Build succeeded\nDone")
-        print("PASS: UnifiedDiffParser and ANSITextSanitizer parity helpers")
+
+        // Markdown image extraction, workspace path normalization & tool output image projection
+        let mdWithImages = """
+        Here is the screenshot:
+        ![界面预览](/home/user/app/preview.png)
+        Inline ![svg icon](<file:///tmp/my%20icon.svg>) and ![remote](https://example.com/chart.png "Chart")
+        """
+        let extractedImgs = MarkdownImageExtractor.extractAll(from: mdWithImages)
+        precondition(extractedImgs.count == 3)
+        precondition(extractedImgs[0].alt == "界面预览" && extractedImgs[0].rawSource == "/home/user/app/preview.png")
+        precondition(MarkdownImageExtractor.normalizeWorkspacePath(extractedImgs[0].rawSource) == "/home/user/app/preview.png")
+        precondition(MarkdownImageExtractor.normalizeWorkspacePath(extractedImgs[1].rawSource) == "/tmp/my icon.svg")
+        precondition(MarkdownImageExtractor.normalizeWorkspacePath(extractedImgs[2].rawSource) == nil)
+        let strippedMd = MarkdownImageExtractor.stripImageTokens(from: "Check ![pic](a.png) now")
+        precondition(strippedMd == "Check  now")
+
+        let toolImgItem: [String: Any] = [
+            "id": "tool-img-1",
+            "type": "dynamic_tool",
+            "title": "浏览器截图",
+            "status": "completed",
+            "output": ["content": [["type": "image", "mimeType": "image/png"]]],
+            "startedAt": date
+        ]
+        var projWithToolImg = projection
+        projWithToolImg["turnItems"] = [toolImgItem]
+        let normToolSnap = try adapter.streamItem(
+            ["kind": "snapshot", "snapshotSequence": 5, "projection": projWithToolImg],
+            method: "orchestration.subscribeThread",
+            input: input
+        )!
+        guard case .snapshot(let toolDetail, _) = try ThreadStreamItem.decode(from: normToolSnap) else {
+            fatalError("Missing tool image projection")
+        }
+        let collapsedActs = RenderableActivity.collapse(toolDetail.activities)
+        precondition(collapsedActs.first?.toolOutputImageCount == 1)
+        precondition(collapsedActs.first?.toolOutputItemId == "tool-img-1")
+        print("PASS: UnifiedDiffParser, ANSITextSanitizer, MarkdownImageExtractor and tool-output-image projection")
     }
 }

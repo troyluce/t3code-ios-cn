@@ -2,12 +2,30 @@ import Foundation
 import SwiftUI
 import UIKit
 
+enum T3ResolvedImageCache {
+    nonisolated(unsafe) private static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 140
+        return c
+    }()
+
+    static func image(for key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    static func store(_ image: UIImage, for key: String) {
+        cache.setObject(image, forKey: key as NSString)
+    }
+}
+
 struct MessageBubble: View {
     let role: MessageRole
     let text: String
     let attachments: [ChatImageAttachment]?
     let isStreaming: Bool
     let timestamp: Date
+    var threadId: ThreadID? = nil
+    var workspaceRoot: String? = nil
     var onOpenFileReference: ((String, Int?) -> Void)? = nil
 
     @State private var didCopyMessage: Bool = false
@@ -26,12 +44,24 @@ struct MessageBubble: View {
 
             if role == .user {
                 if !text.isEmpty {
-                    userPlainText
+                    if text.contains("![") {
+                        MarkdownText(
+                            source: text,
+                            baseFont: textFont,
+                            threadId: threadId,
+                            workspaceRoot: workspaceRoot,
+                            onOpenFileReference: onOpenFileReference
+                        )
+                    } else {
+                        userPlainText
+                    }
                 }
             } else if !text.isEmpty {
                 MarkdownText(
                     source: text,
                     baseFont: textFont,
+                    threadId: threadId,
+                    workspaceRoot: workspaceRoot,
                     onOpenFileReference: onOpenFileReference
                 )
             }
@@ -149,23 +179,7 @@ struct MessageBubble: View {
             HStack(spacing: T3Spacing.sm) {
                 ForEach(items) { att in
                     if att.isFileAttachment {
-                        HStack(spacing: 6) {
-                            Image(systemName: "doc.fill")
-                                .font(.caption)
-                                .foregroundStyle(T3Color.primary)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(att.name.isEmpty ? "附件文件" : att.name)
-                                    .font(T3Typography.caption.weight(.medium))
-                                    .foregroundStyle(T3Color.textPrimary)
-                                    .lineLimit(1)
-                                Text(att.formattedSize)
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(T3Color.textTertiary)
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(T3Color.surfaceMuted, in: RoundedRectangle(cornerRadius: T3Radius.md, style: .continuous))
+                        ChatFileAttachmentChip(attachment: att)
                     } else {
                         ChatImageThumbnailView(attachment: att)
                     }
@@ -175,119 +189,325 @@ struct MessageBubble: View {
     }
 }
 
-// MARK: - Chat image thumbnail with full-screen zoom & save
+// MARK: - File Attachment Chip with Download & Share
 
-private struct ChatImageThumbnailView: View {
+private struct ChatFileAttachmentChip: View {
+    @Environment(AppEnvironment.self) private var env: AppEnvironment?
     let attachment: ChatImageAttachment
-    @State private var showFullScreen: Bool = false
-
-    private let thumbWidth: CGFloat = 160
-    private let thumbHeight: CGFloat = 120
+    @State private var isOpening: Bool = false
 
     var body: some View {
         Button {
-            showFullScreen = true
+            Task { await openOrShare() }
+        } label: {
+            HStack(spacing: 6) {
+                if isOpening {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: "doc.fill")
+                        .font(.caption)
+                        .foregroundStyle(T3Color.primary)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(attachment.name.isEmpty ? "附件文件" : attachment.name)
+                        .font(T3Typography.caption.weight(.medium))
+                        .foregroundStyle(T3Color.textPrimary)
+                        .lineLimit(1)
+                    Text(attachment.formattedSize)
+                        .font(.system(size: 10))
+                        .foregroundStyle(T3Color.textTertiary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(T3Color.surfaceMuted, in: RoundedRectangle(cornerRadius: T3Radius.md, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: T3Radius.md, style: .continuous)
+                    .stroke(T3Color.separator, lineWidth: 0.5)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(isOpening)
+    }
+
+    private func openOrShare() async {
+        guard let client = env?.client, !isOpening else { return }
+        await MainActor.run { isOpening = true }
+        defer { Task { @MainActor in isOpening = false } }
+        guard let data = try? await client.fetchChatAttachmentData(attachment) else { return }
+        let safeName = attachment.name.isEmpty ? "attachment-\(attachment.id)" : (attachment.name as NSString).lastPathComponent
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(safeName)
+        try? data.write(to: fileURL, options: .atomic)
+        await MainActor.run {
+            guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
+                  let root = scene.windows.first?.rootViewController else { return }
+            var top = root
+            while let presented = top.presentedViewController { top = presented }
+            let vc = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+            vc.popoverPresentationController?.sourceView = top.view
+            top.present(vc, animated: true)
+        }
+    }
+}
+
+// MARK: - Chat Image Thumbnail (Resolves Signed URL via `assets.createUrl`)
+
+private struct ChatImageThumbnailView: View {
+    @Environment(AppEnvironment.self) private var env: AppEnvironment?
+    let attachment: ChatImageAttachment
+
+    @State private var loadedImage: UIImage?
+    @State private var svgMarkup: String?
+    @State private var isLoading: Bool = false
+    @State private var failed: Bool = false
+    @State private var retryCount: Int = 0
+    @State private var showFullScreen: Bool = false
+
+    private let thumbWidth: CGFloat = 176
+    private let thumbHeight: CGFloat = 132
+
+    private var cacheKey: String {
+        "\(env?.activeProfileID ?? "default")|att|\(attachment.id)"
+    }
+
+    var body: some View {
+        Button {
+            if failed {
+                retryCount += 1
+            } else if loadedImage != nil || svgMarkup != nil {
+                showFullScreen = true
+            }
         } label: {
             thumbnailBody
         }
         .buttonStyle(.plain)
+        .task(id: "\(cacheKey)|\(retryCount)|\(env?.connectionStatus == .connected)") {
+            await loadAttachmentImage()
+        }
         .sheet(isPresented: $showFullScreen) {
-            FullScreenImageSheet(attachment: attachment)
+            T3FullScreenImageViewer(
+                image: loadedImage,
+                svgMarkup: svgMarkup,
+                title: attachment.name.isEmpty ? "图片预览" : attachment.name
+            )
         }
     }
 
     @ViewBuilder
     private var thumbnailBody: some View {
-        if let urlStr = attachment.url, let url = URL(string: urlStr) {
-            AsyncImage(url: url) { phase in
-                switch phase {
-                case .success(let image):
-                    image.resizable().scaledToFill()
-                case .failure:
-                    placeholder
-                case .empty:
-                    ProgressView()
-                @unknown default:
-                    placeholder
-                }
-            }
-            .frame(width: thumbWidth, height: thumbHeight)
-            .clipShape(RoundedRectangle(cornerRadius: T3Radius.md, style: .continuous))
-        } else if let dataUrl = attachment.dataUrl,
-                  let data = Self.dataFromDataURL(dataUrl),
-                  let ui = UIImage(data: data) {
+        if let ui = loadedImage {
             Image(uiImage: ui)
                 .resizable()
                 .scaledToFill()
                 .frame(width: thumbWidth, height: thumbHeight)
                 .clipShape(RoundedRectangle(cornerRadius: T3Radius.md, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: T3Radius.md, style: .continuous)
+                        .stroke(T3Color.separator, lineWidth: 0.5)
+                )
+        } else if let svg = svgMarkup {
+            InlineHTMLWebView(html: Self.wrapSVG(svg))
+                .allowsHitTesting(false)
+                .frame(width: thumbWidth, height: thumbHeight)
+                .background(T3Color.surfaceMuted)
+                .clipShape(RoundedRectangle(cornerRadius: T3Radius.md, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: T3Radius.md, style: .continuous)
+                        .stroke(T3Color.separator, lineWidth: 0.5)
+                )
         } else {
-            placeholder
+            RoundedRectangle(cornerRadius: T3Radius.md, style: .continuous)
+                .fill(T3Color.surfaceMuted)
+                .frame(width: thumbWidth, height: thumbHeight)
+                .overlay {
+                    if isLoading {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else if failed {
+                        VStack(spacing: 4) {
+                            Image(systemName: "arrow.clockwise.circle")
+                                .font(.system(size: 18))
+                                .foregroundStyle(T3Color.textSecondary)
+                            Text("轻点重试加载")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(T3Color.textTertiary)
+                        }
+                    } else {
+                        Image(systemName: "photo")
+                            .foregroundStyle(T3Color.textTertiary)
+                    }
+                }
+                .overlay(
+                    RoundedRectangle(cornerRadius: T3Radius.md, style: .continuous)
+                        .stroke(T3Color.separator, lineWidth: 0.5)
+                )
         }
     }
 
-    private var placeholder: some View {
-        RoundedRectangle(cornerRadius: T3Radius.md)
-            .fill(T3Color.surfaceMuted)
-            .frame(width: thumbWidth, height: thumbHeight)
-            .overlay {
-                Image(systemName: "photo")
-                    .foregroundStyle(T3Color.textTertiary)
+    private func loadAttachmentImage() async {
+        if let cached = T3ResolvedImageCache.image(for: cacheKey) {
+            await MainActor.run {
+                loadedImage = cached
+                failed = false
             }
+            return
+        }
+
+        if let dataUrl = attachment.dataUrl,
+           let inlineData = T3Client.decodeDataURLBytes(dataUrl),
+           let ui = UIImage(data: inlineData) {
+            T3ResolvedImageCache.store(ui, for: cacheKey)
+            await MainActor.run {
+                loadedImage = ui
+                failed = false
+            }
+            return
+        }
+
+        guard let client = env?.client else { return }
+        await MainActor.run {
+            isLoading = true
+            failed = false
+        }
+        do {
+            let data = try await client.fetchChatAttachmentData(attachment)
+            let isSVG = attachment.mimeType.lowercased().contains("svg")
+                || attachment.name.lowercased().hasSuffix(".svg")
+            if isSVG, let text = String(data: data, encoding: .utf8) {
+                await MainActor.run {
+                    svgMarkup = text
+                    isLoading = false
+                }
+            } else if let ui = UIImage(data: data) {
+                T3ResolvedImageCache.store(ui, for: cacheKey)
+                await MainActor.run {
+                    loadedImage = ui
+                    isLoading = false
+                }
+            } else {
+                await MainActor.run {
+                    failed = true
+                    isLoading = false
+                }
+            }
+        } catch {
+            await MainActor.run {
+                failed = true
+                isLoading = false
+            }
+        }
     }
 
-    static func dataFromDataURL(_ string: String) -> Data? {
-        if let range = string.range(of: ";base64,", range: string.startIndex..<string.endIndex) {
-            let b64 = String(string[range.upperBound...])
-            return Data(base64Encoded: b64)
-        }
-        return Data(base64Encoded: string)
+    static func wrapSVG(_ svg: String) -> String {
+        """
+        <!doctype html>
+        <html>
+        <head><meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <style>html,body{margin:0;padding:0;width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:transparent;overflow:hidden;}svg{max-width:100%;max-height:100%;width:auto;height:auto;}</style>
+        </head>
+        <body>\(svg)</body>
+        </html>
+        """
     }
 }
 
-private struct FullScreenImageSheet: View {
-    let attachment: ChatImageAttachment
+// MARK: - Shared Full-Screen Zoomable Image Viewer
+
+struct T3FullScreenImageViewer: View {
+    let image: UIImage?
+    var svgMarkup: String? = nil
+    let title: String
+
     @Environment(\.dismiss) private var dismiss
     @State private var scale: CGFloat = 1.0
+    @State private var lastScale: CGFloat = 1.0
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
     @State private var didSave: Bool = false
 
     var body: some View {
         NavigationStack {
             ZStack {
                 Color.black.ignoresSafeArea()
-                if let dataUrl = attachment.dataUrl,
-                   let data = ChatImageThumbnailView.dataFromDataURL(dataUrl),
-                   let ui = UIImage(data: data) {
+
+                if let ui = image {
                     Image(uiImage: ui)
                         .resizable()
                         .scaledToFit()
                         .scaleEffect(scale)
+                        .offset(offset)
                         .gesture(
                             MagnificationGesture()
-                                .onChanged { value in scale = max(1.0, min(4.0, value)) }
-                        )
-                        .toolbar {
-                            ToolbarItem(placement: .topBarLeading) {
-                                Button(didSave ? "已保存" : "保存相册") {
-                                    UIImageWriteToSavedPhotosAlbum(ui, nil, nil, nil)
-                                    didSave = true
+                                .onChanged { val in
+                                    scale = max(1.0, min(5.0, lastScale * val))
                                 }
-                                .foregroundStyle(.white)
+                                .onEnded { _ in
+                                    lastScale = scale
+                                    if scale <= 1.02 {
+                                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                            scale = 1.0
+                                            lastScale = 1.0
+                                            offset = .zero
+                                            lastOffset = .zero
+                                        }
+                                    }
+                                }
+                        )
+                        .simultaneousGesture(
+                            DragGesture()
+                                .onChanged { value in
+                                    guard scale > 1.02 else { return }
+                                    offset = CGSize(
+                                        width: lastOffset.width + value.translation.width,
+                                        height: lastOffset.height + value.translation.height
+                                    )
+                                }
+                                .onEnded { _ in
+                                    lastOffset = offset
+                                }
+                        )
+                        .onTapGesture(count: 2) {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                                if scale > 1.05 {
+                                    scale = 1.0
+                                    lastScale = 1.0
+                                    offset = .zero
+                                    lastOffset = .zero
+                                } else {
+                                    scale = 2.5
+                                    lastScale = 2.5
+                                }
                             }
                         }
-                } else if let urlStr = attachment.url, let url = URL(string: urlStr) {
-                    AsyncImage(url: url) { phase in
-                        if case .success(let image) = phase {
-                            image.resizable().scaledToFit()
-                        } else {
-                            ProgressView().tint(.white)
+                } else if let svgMarkup {
+                    InlineHTMLWebView(html: ChatImageThumbnailView.wrapSVG(svgMarkup))
+                        .padding()
+                } else {
+                    ProgressView().tint(.white)
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if let ui = image {
+                    ToolbarItem(placement: .topBarLeading) {
+                        HStack(spacing: 14) {
+                            Button(didSave ? "已保存" : "保存相册") {
+                                UIImageWriteToSavedPhotosAlbum(ui, nil, nil, nil)
+                                didSave = true
+                            }
+                            .foregroundStyle(.white)
+
+                            ShareLink(
+                                item: Image(uiImage: ui),
+                                preview: SharePreview(title, image: Image(uiImage: ui))
+                            ) {
+                                Image(systemName: "square.and.arrow.up")
+                                    .foregroundStyle(.white)
+                            }
                         }
                     }
                 }
-            }
-            .navigationTitle(attachment.name.isEmpty ? "图片预览" : attachment.name)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("关闭") { dismiss() }
                         .foregroundStyle(.white)
@@ -300,6 +520,7 @@ private struct FullScreenImageSheet: View {
 // MARK: - Code block with Copy & Preview (#43101)
 
 struct CodeBlockView: View {
+    @Environment(AppEnvironment.self) private var env: AppEnvironment?
     let code: String
     let language: String?
 
@@ -397,6 +618,7 @@ struct CodeBlockView: View {
                         }
                     }
                 }
+                .environment(env)
             } else {
                 HTMLPreviewSheet(title: "代码块预览", htmlSource: code)
             }

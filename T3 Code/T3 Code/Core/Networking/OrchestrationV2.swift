@@ -362,10 +362,19 @@ final class OrchestrationV2 {
             if type == "command_execution" { details["command"] = item["input"] }
             if let file = item["fileName"] as? String { details["changedFiles"] = [file] }
             else if let files = item["changedFiles"] as? [String] { details["changedFiles"] = files }
+            if type == "dynamic_tool" {
+                let imgCount = Self.countToolOutputImages(item["output"])
+                if imgCount > 0, let itemId = item["id"] as? String {
+                    details["toolOutputImageCount"] = imgCount
+                    details["turnItemId"] = itemId
+                    details["threadId"] = threadId
+                }
+            }
+            let detailString = Self.extractActivityDetailText(item: item)
             let payload: [String: Any] = [
                 "title": title,
                 "itemType": type,
-                "detail": item["output"] ?? item["diffStr"] ?? item["text"] ?? "",
+                "detail": detailString,
                 "data": ["item": details]
             ]
             activities.append([
@@ -400,5 +409,43 @@ final class OrchestrationV2 {
         if value == "failed" || value == "error" { return "error" }
         if value == "cancelled" || value == "interrupted" { return "interrupted" }
         return "completed"
+    }
+
+    private nonisolated static func countToolOutputImages(_ output: Any?) -> Int {
+        guard let output else { return 0 }
+        let blocks: [Any]
+        if let arr = output as? [Any] {
+            blocks = arr
+        } else if let dict = output as? [String: Any], let content = dict["content"] as? [Any] {
+            blocks = content
+        } else {
+            blocks = [output]
+        }
+        var count = 0
+        for block in blocks {
+            guard let dict = block as? [String: Any],
+                  (dict["type"] as? String) == "image" else { continue }
+            let source = dict["source"] as? [String: Any]
+            let mime = (source?["media_type"] as? String) ?? (dict["mimeType"] as? String) ?? ""
+            if mime.lowercased().hasPrefix("image/") {
+                count += 1
+                if count >= 8 { break }
+            }
+        }
+        return count
+    }
+
+    private nonisolated static func extractActivityDetailText(item: [String: Any]) -> String {
+        if let str = item["output"] as? String { return str }
+        if let diff = item["diffStr"] as? String { return diff }
+        if let txt = item["text"] as? String { return txt }
+        if let arr = item["output"] as? [[String: Any]] {
+            let texts = arr.compactMap { ($0["type"] as? String) == "text" ? ($0["text"] as? String) : nil }
+            if !texts.isEmpty { return texts.joined(separator: "\n") }
+        } else if let dict = item["output"] as? [String: Any], let content = dict["content"] as? [[String: Any]] {
+            let texts = content.compactMap { ($0["type"] as? String) == "text" ? ($0["text"] as? String) : nil }
+            if !texts.isEmpty { return texts.joined(separator: "\n") }
+        }
+        return ""
     }
 }
