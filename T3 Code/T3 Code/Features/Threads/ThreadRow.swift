@@ -140,11 +140,11 @@ struct ThreadRow: View {
         if thread.isSnoozed { return "moon.zzz.fill" }
         if thread.isSettled { return "checkmark.circle.fill" }
         switch thread.latestTurn?.state {
-        case .running: "ellipsis.message"
-        case .error: "exclamationmark.triangle"
-        case .interrupted: "pause.circle"
-        case .completed: "bubble.left.and.text.bubble.right"
-        case .none: "bubble.left"
+        case .running:     return "ellipsis.message"
+        case .error:       return "exclamationmark.triangle"
+        case .interrupted: return "pause.circle"
+        case .completed:   return "bubble.left.and.text.bubble.right"
+        case .none:        return "bubble.left"
         }
     }
 

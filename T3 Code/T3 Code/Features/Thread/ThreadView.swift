@@ -79,9 +79,7 @@ struct ThreadView: View {
                 isArchived: threadShell.archivedAt != nil
             )
 
-            if let banner = lifecycleStatusBanner {
-                banner
-            }
+            lifecycleStatusBanner
 
             MessageTimelineView(
                 store: store,

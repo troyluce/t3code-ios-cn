@@ -62,7 +62,7 @@ final class ThreadStore {
 
     var activeActivityTitle: String? {
         let rendered = RenderableActivity.collapse(activities)
-        return rendered.last(where: { $0.isRunning })?.title
+        return rendered.last(where: { $0.isInProgress })?.title
     }
 
     var diffChanges: [ThreadDiffChange] {
