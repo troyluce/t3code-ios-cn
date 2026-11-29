@@ -68,18 +68,18 @@ struct RenderableActivity: Identifiable, Hashable, Sendable {
 
         var parsedHtmlRender: HtmlRenderDescriptor?
         if let hrObj = itemDict?["htmlRender"].objectValue,
-           let attId = hrObj["attachmentId"]?.stringValue, !attId.isEmpty {
-            let hrTitle = hrObj["title"]?.stringValue ?? "HTML 预览"
-            let hrHeight = hrObj["height"]?.intValue ?? 320
+           let attId = hrObj["attachmentId"].stringValue, !attId.isEmpty {
+            let hrTitle = hrObj["title"].stringValue ?? "HTML 预览"
+            let hrHeight = hrObj["height"].intValue ?? 320
             parsedHtmlRender = HtmlRenderDescriptor(attachmentId: attId, title: hrTitle, height: hrHeight)
         }
 
         var parsedMcpApp: McpAppDescriptor?
         if let mcpObj = itemDict?["t3McpApp"].objectValue,
-           let attId = mcpObj["attachmentId"]?.stringValue, !attId.isEmpty,
-           let server = mcpObj["server"]?.stringValue, !server.isEmpty,
-           let tool = mcpObj["tool"]?.stringValue, !tool.isEmpty,
-           let uri = mcpObj["resourceUri"]?.stringValue, !uri.isEmpty {
+           let attId = mcpObj["attachmentId"].stringValue, !attId.isEmpty,
+           let server = mcpObj["server"].stringValue, !server.isEmpty,
+           let tool = mcpObj["tool"].stringValue, !tool.isEmpty,
+           let uri = mcpObj["resourceUri"].stringValue, !uri.isEmpty {
             parsedMcpApp = McpAppDescriptor(attachmentId: attId, server: server, tool: tool, resourceUri: uri)
         }
 
