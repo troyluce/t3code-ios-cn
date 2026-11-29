@@ -177,10 +177,7 @@ struct ThreadFilesView: View {
     }
 
     private func iconForEntry(_ entry: WorkspaceEntry) -> String {
-        if entry.isMarkdown { return "doc.richtext" }
-        if entry.isImage { return "photo" }
-        if entry.isTabular { return "tablecells" }
-        return "doc.text"
+        entry.systemIconName
     }
 
     private func reload() async {
@@ -212,16 +209,22 @@ struct ThreadFilesView: View {
 }
 
 struct WorkspaceFileDetailView: View {
-    let threadId: ThreadID
+    let threadId: ThreadID?
     let cwd: String
     let relativePath: String
     var targetLine: Int? = nil
 
-    @Environment(AppEnvironment.self) private var env
+    @Environment(AppEnvironment.self) private var env: AppEnvironment?
+    @Environment(\.colorScheme) private var colorScheme
     @State private var document: WorkspaceFileDocument?
+    @State private var rawBytes: Data?
+    @State private var loadedImage: UIImage?
     @State private var mediaURL: URL?
     @State private var localExportURL: URL?
+    @State private var webNav = T3WebNavigationController()
     @State private var showRenderedPreview: Bool = true
+    @State private var showFullScreenImage: Bool = false
+    @State private var showFullBrowserSheet: Bool = false
     @State private var isLoading: Bool = true
     @State private var errorMessage: String?
     @State private var didCopy: Bool = false
@@ -232,7 +235,7 @@ struct WorkspaceFileDetailView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if entryMeta.isMarkdown || entryMeta.isTabular || entryMeta.isHTML {
+            if entryMeta.supportsRenderedToggle && document != nil {
                 Picker("视图", selection: $showRenderedPreview) {
                     Text("渲染预览").tag(true)
                     Text("源码行号").tag(false)
@@ -246,12 +249,124 @@ struct WorkspaceFileDetailView: View {
                 ProgressView("正在读取文件…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let errorMessage {
-                Text(errorMessage)
-                    .font(T3Typography.footnote)
-                    .foregroundStyle(T3Color.danger)
-                    .padding(T3Spacing.xl)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if entryMeta.isImage, let mediaURL {
+                VStack(spacing: T3Spacing.md) {
+                    Image(systemName: "doc.badge.exclamationmark")
+                        .font(.system(size: 34))
+                        .foregroundStyle(T3Color.warning)
+                    Text(errorMessage)
+                        .font(T3Typography.footnote)
+                        .foregroundStyle(T3Color.danger)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, T3Spacing.xl)
+                    Button("重试读取") {
+                        Task { await loadFile() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                previewContent
+            }
+        }
+        .background(T3Color.surfaceGrouped)
+        .navigationTitle(entryMeta.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if entryMeta.isHTML && showRenderedPreview, mediaURL != nil {
+                    Button {
+                        webNav.reload()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .accessibilityLabel("刷新网页")
+
+                    Button {
+                        showFullBrowserSheet = true
+                    } label: {
+                        Image(systemName: "safari")
+                    }
+                    .accessibilityLabel("全屏浏览器打开")
+                }
+
+                if let doc = document {
+                    Button {
+                        UIPasteboard.general.string = doc.contents
+                        didCopy = true
+                        Task {
+                            try? await Task.sleep(nanoseconds: 1_500_000_000)
+                            await MainActor.run { didCopy = false }
+                        }
+                    } label: {
+                        Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                    }
+                }
+
+                if let localExportURL {
+                    ShareLink(item: localExportURL) {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel("保存到本地或分享")
+                }
+            }
+        }
+        .task(id: relativePath) {
+            await loadFile()
+        }
+        .sheet(isPresented: $showFullScreenImage) {
+            T3FullScreenImageViewer(
+                image: loadedImage,
+                svgMarkup: entryMeta.fileExtension == "svg" ? document?.contents : nil,
+                title: entryMeta.name
+            )
+        }
+        .sheet(isPresented: $showFullBrowserSheet) {
+            if let mediaURL {
+                T3WebBrowserSheet(initialURL: mediaURL, initialTitle: entryMeta.name)
+                    .environment(env)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var previewContent: some View {
+        switch entryMeta.previewKind {
+        case .pdf:
+            if let rawBytes {
+                T3PDFPreviewView(data: rawBytes)
+            } else if let localExportURL {
+                T3QuickLookPreviewView(fileURL: localExportURL)
+                    .ignoresSafeArea(edges: .bottom)
+            }
+        case .officeOrRich, .archive:
+            if let localExportURL {
+                T3QuickLookPreviewView(fileURL: localExportURL)
+                    .ignoresSafeArea(edges: .bottom)
+            }
+        case .video, .audio:
+            if let playURL = localExportURL ?? mediaURL {
+                T3MediaPlayerView(
+                    mediaURL: playURL,
+                    fileName: entryMeta.name,
+                    isAudioOnly: entryMeta.isAudio
+                )
+            }
+        case .image:
+            if let ui = loadedImage {
+                Button {
+                    showFullScreenImage = true
+                } label: {
+                    Image(uiImage: ui)
+                        .resizable()
+                        .scaledToFit()
+                        .padding()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .buttonStyle(.plain)
+            } else if let svgText = document?.contents, entryMeta.fileExtension == "svg" {
+                InlineHTMLWebView(html: svgText)
+            } else if let mediaURL {
                 AsyncImage(url: mediaURL) { phase in
                     switch phase {
                     case .success(let image):
@@ -263,131 +378,231 @@ struct WorkspaceFileDetailView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        case .html:
+            if showRenderedPreview {
+                if let mediaURL {
+                    T3InteractiveWebSurface(
+                        source: .remoteURL(mediaURL),
+                        controller: webNav,
+                        injectT3Theme: false,
+                        isDark: colorScheme == .dark,
+                        allowScrolling: true
+                    )
+                } else if let doc = document {
+                    T3InteractiveWebSurface(
+                        source: .htmlString(html: doc.contents, baseURL: nil),
+                        controller: webNav,
+                        injectT3Theme: false,
+                        isDark: colorScheme == .dark,
+                        allowScrolling: true
+                    )
+                }
             } else if let doc = document {
-                if showRenderedPreview && entryMeta.isMarkdown {
+                T3PlainSourceCodeView(contents: doc.contents, targetLine: targetLine)
+            }
+        case .markdown:
+            if let doc = document {
+                if showRenderedPreview {
                     ScrollView {
-                        MarkdownText(source: doc.contents)
-                            .padding(T3Spacing.lg)
+                        MarkdownText(
+                            source: doc.contents,
+                            threadId: threadId,
+                            workspaceRoot: cwd.isEmpty ? nil : cwd
+                        )
+                        .padding(T3Spacing.lg)
                     }
-                } else if showRenderedPreview && entryMeta.isHTML {
-                    InlineHTMLWebView(html: doc.contents)
-                } else if showRenderedPreview && entryMeta.isTabular {
-                    csvTablePreview(doc.contents)
                 } else {
-                    numberedSourceView(doc.contents)
+                    T3PlainSourceCodeView(contents: doc.contents, targetLine: targetLine)
                 }
             }
-        }
-        .background(T3Color.surfaceGrouped)
-        .navigationTitle(entryMeta.name)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                if let doc = document {
-                    Button {
-                        UIPasteboard.general.string = doc.contents
-                        didCopy = true
-                    } label: {
-                        Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
-                    }
-
-                    if let localExportURL {
-                        ShareLink(item: localExportURL) {
-                            Image(systemName: "square.and.arrow.down")
-                        }
-                        .accessibilityLabel("保存到本地或分享")
-                    }
+        case .ipynb:
+            if showRenderedPreview,
+               let data = rawBytes ?? document?.contents.data(using: .utf8),
+               let notebookMD = NotebookPreviewParser.renderMarkdown(from: data) {
+                ScrollView {
+                    MarkdownText(
+                        source: notebookMD,
+                        threadId: threadId,
+                        workspaceRoot: cwd.isEmpty ? nil : cwd
+                    )
+                    .padding(T3Spacing.lg)
+                }
+            } else if let doc = document {
+                T3PlainSourceCodeView(contents: doc.contents, targetLine: targetLine)
+            }
+        case .mermaid:
+            if let doc = document {
+                if showRenderedPreview {
+                    T3MermaidDiagramView(mermaidSource: doc.contents)
+                } else {
+                    T3PlainSourceCodeView(contents: doc.contents, targetLine: targetLine)
                 }
             }
-        }
-        .task {
-            await loadFile()
-        }
-    }
-
-    private func numberedSourceView(_ contents: String) -> some View {
-        let lines = contents.components(separatedBy: "\n")
-        return ScrollViewReader { proxy in
-            ScrollView([.vertical, .horizontal]) {
-                LazyVStack(alignment: .leading, spacing: 1) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
-                        let lineNo = idx + 1
-                        let isHighlighted = (targetLine == lineNo)
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            Text("\(lineNo)")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(T3Color.textTertiary)
-                                .frame(width: 42, alignment: .trailing)
-                            Text(line.isEmpty ? " " : line)
-                                .font(.system(.footnote, design: .monospaced))
-                                .foregroundStyle(T3Color.textPrimary)
-                                .textSelection(.enabled)
-                        }
-                        .padding(.vertical, 1)
-                        .padding(.horizontal, 8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(isHighlighted ? T3Color.warning.opacity(0.22) : Color.clear)
-                        .id(lineNo)
-                    }
-                }
-                .padding(.vertical, T3Spacing.sm)
-            }
-            .onAppear {
-                if let targetLine {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                        withAnimation { proxy.scrollTo(targetLine, anchor: .center) }
-                    }
+        case .tabular:
+            if let doc = document {
+                if showRenderedPreview {
+                    T3DelimitedTableView(
+                        contents: doc.contents,
+                        delimiter: entryMeta.fileExtension == "tsv" ? "\t" : ","
+                    )
+                } else {
+                    T3PlainSourceCodeView(contents: doc.contents, targetLine: targetLine)
                 }
             }
-        }
-    }
-
-    private func csvTablePreview(_ contents: String) -> some View {
-        let sep: Character = entryMeta.fileExtension == "tsv" ? "\t" : ","
-        let rows = contents.split(separator: "\n").prefix(120).map { line in
-            line.split(separator: sep, omittingEmptySubsequences: false).map(String.init)
-        }
-        return ScrollView([.horizontal, .vertical]) {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
-                    HStack(spacing: 0) {
-                        ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-                            Text(cell)
-                                .font(rIdx == 0 ? T3Typography.caption.weight(.bold) : T3Typography.caption)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .frame(minWidth: 96, alignment: .leading)
-                        }
-                    }
-                    .background(rIdx == 0 ? T3Color.surfaceMuted : Color.clear)
-                    Divider().overlay(T3Color.separator)
-                }
+        case .text, .binary:
+            if let doc = document {
+                T3PlainSourceCodeView(contents: doc.contents, targetLine: targetLine)
+            } else if let localExportURL {
+                T3QuickLookPreviewView(fileURL: localExportURL)
+                    .ignoresSafeArea(edges: .bottom)
             }
-            .padding(T3Spacing.md)
         }
     }
 
     private func loadFile() async {
-        guard let client = env.client else { return }
+        guard let client = env?.client else {
+            await MainActor.run {
+                errorMessage = "当前未连接到 T3 服务器。"
+                isLoading = false
+            }
+            return
+        }
         await MainActor.run {
             isLoading = true
             errorMessage = nil
         }
         defer { Task { @MainActor in isLoading = false } }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("t3-workspace-preview", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let exportFile = tempDir.appendingPathComponent(entryMeta.name)
+
         do {
+            // 1. Image files: download bytes directly for zoom + SVG + offline share
             if entryMeta.isImage {
-                let url = try await client.createWorkspaceMediaURL(threadId: threadId, relativePath: relativePath)
-                await MainActor.run { mediaURL = url }
-            } else {
-                let doc = try await client.readProjectFile(cwd: cwd, relativePath: relativePath)
-                let exportFile = FileManager.default.temporaryDirectory.appendingPathComponent(entryMeta.name)
-                try? doc.contents.data(using: .utf8)?.write(to: exportFile, options: .atomic)
+                if let signed = try? await client.createWorkspacePreviewURL(
+                    threadId: threadId,
+                    cwd: cwd,
+                    path: relativePath,
+                    preferDirectoryScope: false
+                ) {
+                    await MainActor.run { mediaURL = signed }
+                    if let bytes = try? await client.downloadAssetBytes(from: signed, includeBearerAuth: false) {
+                        try? bytes.write(to: exportFile, options: .atomic)
+                        if entryMeta.fileExtension == "svg", let xml = String(data: bytes, encoding: .utf8) {
+                            await MainActor.run {
+                                rawBytes = bytes
+                                localExportURL = exportFile
+                                document = WorkspaceFileDocument(relativePath: relativePath, contents: xml, byteLength: bytes.count, truncated: false, readOnly: true)
+                            }
+                        } else if let ui = UIImage(data: bytes) {
+                            await MainActor.run {
+                                rawBytes = bytes
+                                loadedImage = ui
+                                localExportURL = exportFile
+                            }
+                        }
+                        return
+                    }
+                }
+                throw T3Error.requestFailed("无法读取图片文件。")
+            }
+
+            // 2. HTML files: mint directory-scoped `workspace-file` URL so relative CSS/JS/images load!
+            if entryMeta.isHTML {
+                if let signedPageURL = try? await client.createWorkspacePreviewURL(
+                    threadId: threadId,
+                    cwd: cwd,
+                    path: relativePath,
+                    preferDirectoryScope: true
+                ) {
+                    await MainActor.run { mediaURL = signedPageURL }
+                }
+                if !relativePath.hasPrefix("/") && !cwd.isEmpty,
+                   let doc = try? await client.readProjectFile(cwd: cwd, relativePath: relativePath) {
+                    try? doc.contents.data(using: .utf8)?.write(to: exportFile, options: .atomic)
+                    await MainActor.run {
+                        document = doc
+                        localExportURL = exportFile
+                        if targetLine != nil { showRenderedPreview = false }
+                    }
+                } else if let bytes = try? await client.fetchWorkspaceFileBytes(threadId: threadId, cwd: cwd, path: relativePath) {
+                    try? bytes.write(to: exportFile, options: .atomic)
+                    if let decoded = MultiEncodingTextDecoder.decode(bytes) {
+                        await MainActor.run {
+                            document = WorkspaceFileDocument(relativePath: relativePath, contents: decoded.text, byteLength: bytes.count, truncated: decoded.truncated, readOnly: true)
+                            localExportURL = exportFile
+                            if targetLine != nil { showRenderedPreview = false }
+                        }
+                    }
+                }
+                if mediaURL == nil && document == nil {
+                    throw T3Error.requestFailed("无法加载该 HTML 页面。")
+                }
+                return
+            }
+
+            // 3. Binary documents & media (.pdf, .docx, .xlsx, .pptx, .rtf, .zip, .mp4, .mp3, etc.)
+            if entryMeta.needsBinaryAssetFetch {
+                let signed = try await client.createWorkspacePreviewURL(
+                    threadId: threadId,
+                    cwd: cwd,
+                    path: relativePath,
+                    preferDirectoryScope: false
+                )
+                await MainActor.run { mediaURL = signed }
+                let bytes = try await client.downloadAssetBytes(from: signed, includeBearerAuth: false)
+                try? bytes.write(to: exportFile, options: .atomic)
                 await MainActor.run {
-                    document = doc
+                    rawBytes = bytes
                     localExportURL = exportFile
+                }
+                return
+            }
+
+            // 4. Text / Markdown / CSV / Notebook / Source code — try `projects.readFile` first, fallback to `assets.createUrl` + GB18030/UTF-8 multi-encoding decoder!
+            if !relativePath.hasPrefix("/") && !cwd.isEmpty {
+                do {
+                    let doc = try await client.readProjectFile(cwd: cwd, relativePath: relativePath)
+                    let utf8Data = doc.contents.data(using: .utf8)
+                    try? utf8Data?.write(to: exportFile, options: .atomic)
+                    await MainActor.run {
+                        document = doc
+                        rawBytes = utf8Data
+                        localExportURL = exportFile
+                        if targetLine != nil {
+                            showRenderedPreview = false
+                        }
+                    }
+                    return
+                } catch {
+                    // Fall through to raw asset download (handles GB18030 / GBK text or binary files!)
+                }
+            }
+
+            let bytes = try await client.fetchWorkspaceFileBytes(threadId: threadId, cwd: cwd, path: relativePath)
+            try? bytes.write(to: exportFile, options: .atomic)
+            if let decoded = MultiEncodingTextDecoder.decode(bytes) {
+                await MainActor.run {
+                    rawBytes = bytes
+                    localExportURL = exportFile
+                    document = WorkspaceFileDocument(
+                        relativePath: relativePath,
+                        contents: decoded.text,
+                        byteLength: bytes.count,
+                        truncated: decoded.truncated,
+                        readOnly: true
+                    )
                     if targetLine != nil {
                         showRenderedPreview = false
                     }
+                }
+            } else {
+                await MainActor.run {
+                    rawBytes = bytes
+                    localExportURL = exportFile
                 }
             }
         } catch {

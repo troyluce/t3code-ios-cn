@@ -31,6 +31,8 @@ struct RenderableActivity: Identifiable, Hashable, Sendable {
     let toolOutputThreadId: String?
     let toolOutputItemId: String?
     let toolOutputImageCount: Int
+    let htmlRender: HtmlRenderDescriptor?
+    let mcpApp: McpAppDescriptor?
 
     /// Returns nil if the activity should not be rendered inline (handled by
     /// dedicated cards or considered noise).
@@ -64,6 +66,23 @@ struct RenderableActivity: Identifiable, Hashable, Sendable {
         let imgItemId = itemDict?["turnItemId"].stringValue
         let imgThreadId = itemDict?["threadId"].stringValue
 
+        var parsedHtmlRender: HtmlRenderDescriptor?
+        if let hrObj = itemDict?["htmlRender"].objectValue,
+           let attId = hrObj["attachmentId"]?.stringValue, !attId.isEmpty {
+            let hrTitle = hrObj["title"]?.stringValue ?? "HTML 预览"
+            let hrHeight = hrObj["height"]?.intValue ?? 320
+            parsedHtmlRender = HtmlRenderDescriptor(attachmentId: attId, title: hrTitle, height: hrHeight)
+        }
+
+        var parsedMcpApp: McpAppDescriptor?
+        if let mcpObj = itemDict?["t3McpApp"].objectValue,
+           let attId = mcpObj["attachmentId"]?.stringValue, !attId.isEmpty,
+           let server = mcpObj["server"]?.stringValue, !server.isEmpty,
+           let tool = mcpObj["tool"]?.stringValue, !tool.isEmpty,
+           let uri = mcpObj["resourceUri"]?.stringValue, !uri.isEmpty {
+            parsedMcpApp = McpAppDescriptor(attachmentId: attId, server: server, tool: tool, resourceUri: uri)
+        }
+
         return RenderableActivity(
             id: activity.id,
             createdAt: activity.createdAt,
@@ -77,7 +96,9 @@ struct RenderableActivity: Identifiable, Hashable, Sendable {
             isInProgress: inProgress,
             toolOutputThreadId: imgThreadId,
             toolOutputItemId: imgItemId,
-            toolOutputImageCount: imgCount
+            toolOutputImageCount: imgCount,
+            htmlRender: parsedHtmlRender,
+            mcpApp: parsedMcpApp
         )
     }
 
@@ -131,7 +152,9 @@ struct RenderableActivity: Identifiable, Hashable, Sendable {
             isInProgress: next.isInProgress,
             toolOutputThreadId: next.toolOutputThreadId ?? previous.toolOutputThreadId,
             toolOutputItemId: next.toolOutputItemId ?? previous.toolOutputItemId,
-            toolOutputImageCount: max(previous.toolOutputImageCount, next.toolOutputImageCount)
+            toolOutputImageCount: max(previous.toolOutputImageCount, next.toolOutputImageCount),
+            htmlRender: next.htmlRender ?? previous.htmlRender,
+            mcpApp: next.mcpApp ?? previous.mcpApp
         )
     }
 

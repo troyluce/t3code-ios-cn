@@ -154,8 +154,12 @@ struct MessageTimelineView: View {
             )
             .id(row.id)
         case .activity(let activity):
-            ActivityRow(activity: activity, threadId: threadShell.id)
-                .id(row.id)
+            ActivityRow(
+                activity: activity,
+                threadId: threadShell.id,
+                onOpenFileReference: onOpenFileReference
+            )
+            .id(row.id)
         }
     }
 

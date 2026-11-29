@@ -11,6 +11,8 @@ struct ThreadView: View {
     @State private var showDiffSheet: Bool = false
     @State private var showFilesSheet: Bool = false
     @State private var fileJumpTarget: (path: String, line: Int?)?
+    @State private var directPreviewFileTarget: DetectedFileReference?
+    @State private var showWebBrowserSheet: Bool = false
     @State private var showTerminalSheet: Bool = false
     @State private var showGitSheet: Bool = false
     @State private var showSubagentsSheet: Bool = false
@@ -50,6 +52,7 @@ struct ThreadView: View {
                 isSettled: (store.detail?.settledAt ?? threadShell.settledAt) != nil,
                 isSnoozed: IndefiniteSnooze.isEffectivelySnoozed(snoozedUntil: store.detail?.snoozedUntil ?? threadShell.snoozedUntil),
                 onBack: { dismiss() },
+                onOpenBrowser: { showWebBrowserSheet = true },
                 onOpenFiles: gitCwd == nil ? nil : {
                     fileJumpTarget = nil
                     showFilesSheet = true
@@ -85,8 +88,7 @@ struct ThreadView: View {
                 store: store,
                 threadShell: threadShell,
                 onOpenFileReference: { path, line in
-                    fileJumpTarget = (path, line)
-                    showFilesSheet = true
+                    directPreviewFileTarget = DetectedFileReference(path: path, line: line)
                 }
             )
 
@@ -125,6 +127,24 @@ struct ThreadView: View {
                 )
                 .environment(env)
             }
+        }
+        .sheet(item: $directPreviewFileTarget) { target in
+            T3DirectFilePreviewSheet(
+                threadId: threadShell.id,
+                cwd: gitCwd ?? "",
+                filePath: target.path,
+                targetLine: target.line,
+                onBrowseFolder: gitCwd == nil ? nil : {
+                    fileJumpTarget = nil
+                    showFilesSheet = true
+                }
+            )
+            .environment(env)
+        }
+        .sheet(isPresented: $showWebBrowserSheet) {
+            let defaultWebURL = defaultBrowserPreviewURL
+            T3WebBrowserSheet(initialURL: defaultWebURL, initialTitle: "网页预览")
+                .environment(env)
         }
         .sheet(isPresented: $showTerminalSheet) {
             if let cwd = gitCwd {
@@ -271,6 +291,25 @@ struct ThreadView: View {
             return AppAccent.color(for: accentRaw)
         }
         return nil
+    }
+
+    private var defaultBrowserPreviewURL: URL {
+        // Prefer the latest HTTP(S) URL mentioned in assistant messages (e.g., dev server port 5173/3000)
+        for msg in store.messages.reversed() where msg.role == .assistant {
+            if let range = msg.text.range(of: #"https?://[^\s\)\]>\"'`]+"#, options: .regularExpression) {
+                let candidate = String(msg.text[range])
+                if let url = URL(string: candidate), url.host != nil {
+                    return url
+                }
+            }
+        }
+        if let host = env.serverURL?.host, !host.isEmpty {
+            let scheme = env.serverURL?.scheme ?? "http"
+            if let url = URL(string: "\(scheme)://\(host):5173") {
+                return url
+            }
+        }
+        return env.serverURL ?? URL(string: "https://example.com")!
     }
 
     private var gitSheet: some View {
@@ -793,6 +832,7 @@ struct ThreadHeaderView: View {
     let isSnoozed: Bool
 
     let onBack: () -> Void
+    var onOpenBrowser: (() -> Void)? = nil
     var onOpenFiles: (() -> Void)?
     var onOpenTerminal: (() -> Void)?
     let onViewDiffs: () -> Void
@@ -845,6 +885,15 @@ struct ThreadHeaderView: View {
                 .foregroundStyle(T3Color.textTertiary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let onOpenBrowser {
+                T3Style.ToolbarChip(size: 32, action: onOpenBrowser) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(T3Color.textPrimary)
+                }
+                .accessibilityLabel("网页预览")
+            }
 
             if let onOpenFiles {
                 T3Style.ToolbarChip(size: 32, action: onOpenFiles) {

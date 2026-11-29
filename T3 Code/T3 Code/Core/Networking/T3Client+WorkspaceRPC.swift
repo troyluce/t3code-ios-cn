@@ -91,11 +91,135 @@ extension T3Client {
     }
 
     func createWorkspaceMediaURL(threadId: ThreadID, relativePath: String) async throws -> URL {
-        try await createAssetURL(resource: [
+        let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try await createAssetURL(resource: [
             "_tag": "media-file",
             "threadId": threadId.rawValue,
-            "path": relativePath
+            "path": trimmed
         ])
+    }
+
+    func currentServerBaseURL() async -> URL {
+        let cfg = await connection.currentConfig()
+        return cfg.serverURL
+    }
+
+    /// Mints a signed preview URL for a workspace or host file (`workspace-file` supports HTML relative CSS/JS/images; `media-file` supports arbitrary allowed paths and audio/video).
+    func createWorkspacePreviewURL(threadId: ThreadID?,
+                                   cwd: String,
+                                   path: String,
+                                   preferDirectoryScope: Bool = false) async throws -> URL {
+        let cleanCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let absolutePath: String
+        let relativePath: String
+        let isOutsideWorkspace: Bool
+
+        if cleanPath.hasPrefix("/") {
+            absolutePath = cleanPath
+            let normalizedCwd = cleanCwd.hasSuffix("/") ? String(cleanCwd.dropLast()) : cleanCwd
+            if !normalizedCwd.isEmpty && cleanPath.hasPrefix(normalizedCwd + "/") {
+                relativePath = String(cleanPath.dropFirst(normalizedCwd.count + 1))
+                isOutsideWorkspace = false
+            } else {
+                relativePath = cleanPath
+                isOutsideWorkspace = true
+            }
+        } else {
+            var rel = cleanPath
+            while rel.hasPrefix("./") { rel = String(rel.dropFirst(2)) }
+            relativePath = rel
+            if cleanCwd.isEmpty {
+                absolutePath = rel
+            } else {
+                let normalizedCwd = cleanCwd.hasSuffix("/") ? String(cleanCwd.dropLast()) : cleanCwd
+                absolutePath = normalizedCwd + "/" + rel
+            }
+            isOutsideWorkspace = false
+        }
+
+        if let threadId {
+            let primaryTag = (preferDirectoryScope && !isOutsideWorkspace) ? "workspace-file" : "media-file"
+            let primaryPath = primaryTag == "workspace-file" ? absolutePath : (cleanPath.hasPrefix("/") ? absolutePath : relativePath)
+            if let url = try? await createAssetURL(resource: [
+                "_tag": primaryTag,
+                "threadId": threadId.rawValue,
+                "path": String(primaryPath.prefix(1024))
+            ]) {
+                return url
+            }
+            let altTag = primaryTag == "workspace-file" ? "media-file" : "workspace-file"
+            if let url = try? await createAssetURL(resource: [
+                "_tag": altTag,
+                "threadId": threadId.rawValue,
+                "path": String(absolutePath.prefix(1024))
+            ]) {
+                return url
+            }
+        }
+
+        if !cleanCwd.isEmpty && !isOutsideWorkspace {
+            return try await createAssetURL(resource: [
+                "_tag": "draft-workspace-file",
+                "cwd": String(cleanCwd.prefix(1024)),
+                "path": String(relativePath.prefix(1024))
+            ])
+        }
+
+        throw T3Error.requestFailed("无法为该文件生成预览链接。")
+    }
+
+    func fetchWorkspaceFileBytes(threadId: ThreadID?, cwd: String, path: String) async throws -> Data {
+        let signedURL = try await createWorkspacePreviewURL(
+            threadId: threadId,
+            cwd: cwd,
+            path: path,
+            preferDirectoryScope: false
+        )
+        return try await downloadAssetBytes(from: signedURL, includeBearerAuth: false)
+    }
+
+    func createHtmlRenderAssetURL(_ render: HtmlRenderDescriptor) async throws -> URL {
+        try await createAssetURL(resource: [
+            "_tag": "attachment",
+            "attachmentId": render.attachmentId,
+            "fileName": render.fileName,
+            "mimeType": "text/html",
+            "disposition": "inline"
+        ])
+    }
+
+    func createMcpAppAssetURL(_ app: McpAppDescriptor) async throws -> URL {
+        try await createAssetURL(resource: [
+            "_tag": "attachment",
+            "attachmentId": app.attachmentId,
+            "mimeType": "text/html",
+            "disposition": "inline",
+            "renderIntent": "mcp-app"
+        ])
+    }
+
+    func createChatAttachmentSignedURL(_ attachment: ChatImageAttachment) async throws -> URL {
+        let cfg = await connection.currentConfig()
+        if let rawURL = attachment.url?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawURL.isEmpty,
+           let resolved = URL(string: rawURL, relativeTo: cfg.serverURL)?.absoluteURL {
+            return resolved
+        }
+        var resource: [String: Any] = [
+            "_tag": "attachment",
+            "attachmentId": attachment.id,
+            "disposition": "inline"
+        ]
+        let cleanName = attachment.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanName.isEmpty {
+            resource["fileName"] = String(cleanName.prefix(255))
+        }
+        let cleanMime = attachment.mimeType.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanMime.isEmpty {
+            resource["mimeType"] = String(cleanMime.prefix(100))
+        }
+        return try await createAssetURL(resource: resource)
     }
 
     func downloadAssetBytes(from url: URL, includeBearerAuth: Bool = false) async throws -> Data {

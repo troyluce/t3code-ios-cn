@@ -369,8 +369,42 @@ final class OrchestrationV2 {
                     details["turnItemId"] = itemId
                     details["threadId"] = threadId
                 }
+                if let structured = Self.extractDynamicToolResultData(item["output"]) {
+                    if let hr = structured["htmlRender"] as? [String: Any],
+                       let attId = hr["attachmentId"] as? String, !attId.isEmpty {
+                        let hrTitle = (hr["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "HTML 预览"
+                        let hrHeight: Int
+                        if let i = hr["height"] as? Int {
+                            hrHeight = i
+                        } else if let d = hr["height"] as? Double, d.isFinite {
+                            hrHeight = Int(d.rounded())
+                        } else {
+                            hrHeight = 320
+                        }
+                        details["htmlRender"] = [
+                            "attachmentId": attId,
+                            "title": hrTitle.isEmpty ? "HTML 预览" : hrTitle,
+                            "height": min(2000, max(80, hrHeight))
+                        ]
+                    }
+                    if let mcp = structured["t3McpApp"] as? [String: Any],
+                       let attId = mcp["attachmentId"] as? String, !attId.isEmpty,
+                       let server = mcp["server"] as? String, !server.isEmpty,
+                       let tool = mcp["tool"] as? String, !tool.isEmpty,
+                       let resourceUri = mcp["resourceUri"] as? String, resourceUri.hasPrefix("ui://") {
+                        details["t3McpApp"] = [
+                            "attachmentId": attId,
+                            "server": server,
+                            "tool": tool,
+                            "resourceUri": resourceUri
+                        ]
+                    }
+                    if let sent = structured["sentMessage"] as? String, !sent.isEmpty {
+                        details["sentMessage"] = sent
+                    }
+                }
             }
-            let detailString = Self.extractActivityDetailText(item: item)
+            let detailString = (details["sentMessage"] as? String) ?? Self.extractActivityDetailText(item: item)
             let payload: [String: Any] = [
                 "title": title,
                 "itemType": type,
@@ -433,6 +467,61 @@ final class OrchestrationV2 {
             }
         }
         return count
+    }
+
+    private nonisolated static func extractDynamicToolResultData(_ value: Any?, depth: Int = 0) -> [String: Any]? {
+        guard depth <= 5, let value, !(value is NSNull) else { return nil }
+        if let str = value as? String {
+            guard str.utf8.count <= 32_768 else { return nil }
+            let marker = "\nCommand output:\n"
+            let candidate: String
+            if let range = str.range(of: marker) {
+                candidate = String(str[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                candidate = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard candidate.first == "{" || candidate.first == "[",
+                  let data = candidate.data(using: .utf8),
+                  let parsed = try? JSONSerialization.jsonObject(with: data) else {
+                return nil
+            }
+            return extractDynamicToolResultData(parsed, depth: depth + 1)
+        }
+        if let arr = value as? [Any] {
+            for elem in arr.prefix(32) {
+                if let block = elem as? [String: Any] {
+                    if let textObj = block["text"] as? [String: Any],
+                       let nested = extractDynamicToolResultData(textObj["text"] ?? textObj, depth: depth + 1) {
+                        return nested
+                    }
+                    if let textStr = block["text"] as? String,
+                       let nested = extractDynamicToolResultData(textStr, depth: depth + 1) {
+                        return nested
+                    }
+                }
+            }
+            return nil
+        }
+        guard let dict = value as? [String: Any] else { return nil }
+        let isFailed = (dict["isError"] as? Bool == true)
+            || (dict["is_error"] as? Bool == true)
+            || (dict["_tag"] as? String == "OrchestratorMcpFailure")
+            || (dict["error"] != nil && !(dict["error"] is NSNull))
+        if isFailed { return nil }
+
+        if dict["htmlRender"] != nil || dict["t3McpApp"] != nil || dict["sentMessage"] != nil {
+            return dict
+        }
+        if let structured = dict["structuredContent"] {
+            return extractDynamicToolResultData(structured, depth: depth + 1)
+        }
+        if let content = dict["content"] {
+            return extractDynamicToolResultData(content, depth: depth + 1)
+        }
+        if let outStr = dict["output"] as? String {
+            return extractDynamicToolResultData(outStr, depth: depth + 1)
+        }
+        return dict
     }
 
     private nonisolated static func extractActivityDetailText(item: [String: Any]) -> String {

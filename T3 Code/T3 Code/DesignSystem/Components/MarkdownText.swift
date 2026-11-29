@@ -4,6 +4,7 @@ import UIKit
 import WebKit
 
 struct MarkdownText: View {
+    @Environment(AppEnvironment.self) private var env: AppEnvironment?
     let source: String
     var baseFont: Font = T3Typography.body
     var secondaryColor: Color = T3Color.textSecondary
@@ -12,11 +13,59 @@ struct MarkdownText: View {
     var workspaceRoot: String? = nil
     var onOpenFileReference: ((String, Int?) -> Void)? = nil
 
+    @State private var activeWebPreviewURL: URL?
+    @State private var activeDirectFileTarget: DetectedFileReference?
+
     var body: some View {
         VStack(alignment: .leading, spacing: T3Spacing.sm) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 blockView(block)
             }
+        }
+        .environment(\.openURL, OpenURLAction { url in
+            handleTappedLink(url)
+        })
+        .sheet(item: Binding(
+            get: { activeWebPreviewURL.map { MarkdownPreviewURLItem(url: $0) } },
+            set: { activeWebPreviewURL = $0?.url }
+        )) { item in
+            T3WebBrowserSheet(initialURL: item.url)
+                .environment(env)
+        }
+        .sheet(item: $activeDirectFileTarget) { ref in
+            T3DirectFilePreviewSheet(
+                threadId: threadId,
+                cwd: workspaceRoot ?? "",
+                filePath: ref.path,
+                targetLine: ref.line
+            )
+            .environment(env)
+        }
+    }
+
+    private func handleTappedLink(_ url: URL) -> OpenURLAction.Result {
+        guard let action = MarkdownLinkClassifier.classify(
+            rawHref: url.absoluteString,
+            workspaceRoot: workspaceRoot
+        ) else {
+            return .systemAction
+        }
+        switch action {
+        case .workspaceFile(let path, let line):
+            if let onOpenFileReference {
+                onOpenFileReference(path, line)
+            } else {
+                activeDirectFileTarget = DetectedFileReference(path: path, line: line)
+            }
+            return .handled
+        case .webURL(let targetURL, _):
+            activeWebPreviewURL = targetURL
+            return .handled
+        case .threadConversation(let id):
+            env?.navigateToThreadID(ThreadID(rawValue: id))
+            return .handled
+        case .systemExternal(let sysURL):
+            return .systemAction(sysURL)
         }
     }
 
@@ -107,28 +156,30 @@ struct MarkdownText: View {
 
     @ViewBuilder
     private func fileReferenceChips(in raw: String) -> some View {
-        if let onOpenFileReference {
-            let refs = InlineFileReferenceDetector.extract(from: raw)
-            if !refs.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(refs) { ref in
-                            Button {
+        let refs = InlineFileReferenceDetector.extract(from: raw, workspaceRoot: workspaceRoot)
+        if !refs.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(refs) { ref in
+                        Button {
+                            if let onOpenFileReference {
                                 onOpenFileReference(ref.path, ref.line)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "doc.text")
-                                        .font(.system(size: 10, weight: .semibold))
-                                    Text(ref.displayLabel)
-                                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                }
-                                .foregroundStyle(T3Color.primary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(T3Color.primary.opacity(0.12), in: Capsule())
+                            } else {
+                                activeDirectFileTarget = ref
                             }
-                            .buttonStyle(.plain)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: ref.iconName)
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text(ref.displayLabel)
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            }
+                            .foregroundStyle(T3Color.primary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(T3Color.primary.opacity(0.12), in: Capsule())
                         }
+                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -363,6 +414,11 @@ private struct T3MarkdownImageView: View {
 
 // MARK: - Inline File Reference Detector (#44767 Clickable file:line chips)
 
+private struct MarkdownPreviewURLItem: Identifiable {
+    let url: URL
+    var id: String { url.absoluteString }
+}
+
 struct DetectedFileReference: Identifiable, Hashable {
     let path: String
     let line: Int?
@@ -372,34 +428,97 @@ struct DetectedFileReference: Identifiable, Hashable {
         if let line { return "\(name):\(line)" }
         return name
     }
+    var iconName: String {
+        DocumentPreviewClassifier.classify(fileName: path, mimeType: nil).systemIconName
+    }
 }
 
 private enum InlineFileReferenceDetector {
     private static let knownExtensions: Set<String> = [
-        "swift", "ts", "tsx", "js", "jsx", "py", "go", "rs", "java", "kt",
-        "json", "yml", "yaml", "md", "css", "scss", "html", "sql", "sh", "c", "cpp", "h", "plist"
+        "swift", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "rs", "java", "kt",
+        "json", "yml", "yaml", "toml", "xml", "md", "markdown", "mdx", "css", "scss",
+        "html", "htm", "sql", "sh", "c", "cpp", "h", "plist",
+        "pdf", "docx", "doc", "xlsx", "xls", "pptx", "ppt", "rtf",
+        "pages", "numbers", "key", "odt", "ods", "odp", "epub", "ipynb",
+        "csv", "tsv", "txt", "log", "mmd", "mermaid", "zip",
+        "mp4", "mov", "m4v", "mp3", "m4a", "wav"
     ]
 
-    static func extract(from text: String) -> [DetectedFileReference] {
-        guard text.contains("`") else { return [] }
+    static func extract(from text: String, workspaceRoot: String? = nil) -> [DetectedFileReference] {
         var results: [DetectedFileReference] = []
         var seen: Set<String> = []
+
+        // 1. Extract Markdown file links `[label](href)` (excluding `![alt](img)`)
+        if text.contains("](") {
+            for linkHref in extractMarkdownLinkTargets(from: text) {
+                if case .workspaceFile(let path, let line) = MarkdownLinkClassifier.classify(rawHref: linkHref, workspaceRoot: workspaceRoot) {
+                    let ext = (path as NSString).pathExtension.lowercased()
+                    guard !ext.isEmpty else { continue }
+                    let kind = DocumentPreviewClassifier.classify(fileName: path, mimeType: nil)
+                    // Skip raster images already shown inline by `T3MarkdownImageView` unless explicitly linked
+                    if kind == .image && text.contains("![" ) && text.contains(linkHref) { continue }
+                    let ref = DetectedFileReference(path: path, line: line)
+                    if seen.insert(ref.id).inserted {
+                        results.append(ref)
+                    }
+                }
+            }
+        }
+
+        // 2. Extract backticked file/document paths `` `path/to/file.ext:line` ``
+        guard text.contains("`") else { return results }
         let parts = text.split(separator: "`", omittingEmptySubsequences: false)
-        // Odd indices are inside backticks
         for idx in stride(from: 1, to: parts.count, by: 2) {
             let candidate = String(parts[idx]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !candidate.isEmpty, !candidate.contains(" "), !candidate.hasPrefix("http") else { continue }
-            let pieces = candidate.split(separator: ":")
-            guard let rawPath = pieces.first.map(String.init) else { continue }
-            let ext = (rawPath as NSString).pathExtension.lowercased()
-            guard knownExtensions.contains(ext) else { continue }
-            let lineNum: Int? = pieces.count >= 2 ? Int(pieces[1]) : nil
-            let ref = DetectedFileReference(path: rawPath, line: lineNum)
-            if seen.insert(ref.id).inserted {
-                results.append(ref)
+            guard !candidate.isEmpty, !candidate.contains("\n"), !candidate.hasPrefix("http") else { continue }
+            if candidate.contains(" "), !candidate.hasPrefix("/"), !candidate.hasPrefix("file://") { continue }
+            if case .workspaceFile(let resolvedPath, let lineNum) = MarkdownLinkClassifier.classify(rawHref: candidate, workspaceRoot: workspaceRoot) {
+                let ext = (resolvedPath as NSString).pathExtension.lowercased()
+                guard knownExtensions.contains(ext) else { continue }
+                let ref = DetectedFileReference(path: resolvedPath, line: lineNum)
+                if seen.insert(ref.id).inserted {
+                    results.append(ref)
+                }
             }
         }
         return results
+    }
+
+    static func extractMarkdownLinkTargets(from text: String) -> [String] {
+        var targets: [String] = []
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            guard let openBracket = text[cursor..<text.endIndex].firstIndex(of: "[") else { break }
+            let isImage = openBracket > text.startIndex && text[text.index(before: openBracket)] == "!"
+            let afterOpen = text.index(after: openBracket)
+            guard let closeBracket = text[afterOpen..<text.endIndex].firstIndex(of: "]") else {
+                cursor = afterOpen
+                continue
+            }
+            let afterClose = text.index(after: closeBracket)
+            guard afterClose < text.endIndex, text[afterClose] == "(" else {
+                cursor = afterClose
+                continue
+            }
+            let insideStart = text.index(after: afterClose)
+            var pCursor = insideStart
+            var depth = 1
+            while pCursor < text.endIndex && depth > 0 {
+                let ch = text[pCursor]
+                if ch == "(" { depth += 1 }
+                else if ch == ")" { depth -= 1 }
+                if depth > 0 { pCursor = text.index(after: pCursor) }
+            }
+            guard depth == 0, pCursor < text.endIndex else { break }
+            if !isImage {
+                let rawTarget = String(text[insideStart..<pCursor]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !rawTarget.isEmpty {
+                    targets.append(rawTarget)
+                }
+            }
+            cursor = text.index(after: pCursor)
+        }
+        return targets
     }
 }
 
@@ -569,23 +688,78 @@ struct InlineHTMLWebView: UIViewRepresentable {
 // MARK: - Inline rendering (#42238 CJK bold support)
 
 private enum InlineMarkdown {
+    /// Rewrites non-HTTP or non-ASCII Markdown link destinations `[label](target)` into `t3link://open?target=...` so Foundation's `AttributedString(markdown:)` always preserves clickable links for `file:///.../中文.docx`, `/abs/path#L10`, and relative `docs/report.pdf`.
+    private static func normalizeLinksForAttributedMarkdown(_ source: String) -> String {
+        guard source.contains("](") else { return source }
+        var output = ""
+        var cursor = source.startIndex
+        while cursor < source.endIndex {
+            guard let openBracket = source[cursor..<source.endIndex].firstIndex(of: "[") else {
+                output.append(contentsOf: source[cursor..<source.endIndex])
+                break
+            }
+            let isImage = openBracket > source.startIndex && source[source.index(before: openBracket)] == "!"
+            output.append(contentsOf: source[cursor..<openBracket])
+            let afterOpen = source.index(after: openBracket)
+            guard !isImage,
+                  let closeBracket = source[afterOpen..<source.endIndex].firstIndex(of: "]") else {
+                output.append("[")
+                cursor = afterOpen
+                continue
+            }
+            let afterClose = source.index(after: closeBracket)
+            guard afterClose < source.endIndex, source[afterClose] == "(" else {
+                output.append(contentsOf: source[openBracket..<afterClose])
+                cursor = afterClose
+                continue
+            }
+            let insideStart = source.index(after: afterClose)
+            var pCursor = insideStart
+            var depth = 1
+            while pCursor < source.endIndex && depth > 0 {
+                let ch = source[pCursor]
+                if ch == "(" { depth += 1 }
+                else if ch == ")" { depth -= 1 }
+                if depth > 0 { pCursor = source.index(after: pCursor) }
+            }
+            guard depth == 0, pCursor < source.endIndex else {
+                output.append(contentsOf: source[openBracket..<source.endIndex])
+                break
+            }
+            let label = String(source[afterOpen..<closeBracket])
+            let rawTarget = String(source[insideStart..<pCursor]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let wrapped = MarkdownLinkClassifier.encodeInternalLinkURL(rawTarget: rawTarget) {
+                output.append("[\(label)](\(wrapped.absoluteString))")
+            } else {
+                output.append(contentsOf: source[openBracket...pCursor])
+            }
+            cursor = source.index(after: pCursor)
+        }
+        return output
+    }
+
     static func attributed(_ source: String,
                            inlineCodeBackground: Color,
                            boldAll: Bool = false) -> AttributedString {
+        let normalized = normalizeLinksForAttributedMarkdown(source)
         let mdOptions = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace,
             failurePolicy: .returnPartiallyParsedIfPossible
         )
-        guard var attributed = try? AttributedString(markdown: source, options: mdOptions) else {
+        guard var attributed = try? AttributedString(markdown: normalized, options: mdOptions) else {
             var fallback = AttributedString(source)
             if boldAll { fallback.font = .body.bold() }
             return fallback
         }
         for run in attributed.runs {
+            if run.link != nil {
+                attributed[run.range].foregroundColor = T3Color.primary
+                attributed[run.range].underlineStyle = .single
+            }
             guard let intent = run.inlinePresentationIntent,
                   intent.contains(.code) else { continue }
             attributed[run.range].backgroundColor = inlineCodeBackground
-            attributed[run.range].foregroundColor = T3Color.textPrimary
+            attributed[run.range].foregroundColor = run.link != nil ? T3Color.primary : T3Color.textPrimary
             attributed[run.range].font = .system(.footnote, design: .monospaced).weight(.medium)
         }
         return attributed

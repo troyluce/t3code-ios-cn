@@ -10,6 +10,7 @@ import UIKit
 struct ActivityRow: View {
     let activity: RenderableActivity
     var threadId: ThreadID? = nil
+    var onOpenFileReference: ((String, Int?) -> Void)? = nil
     @State private var isExpanded: Bool = false
     @AppStorage("accent") private var accentRaw: String = AppAccent.blue.rawValue
 
@@ -21,6 +22,14 @@ struct ActivityRow: View {
             .buttonStyle(.plain)
             .contentShape(Rectangle())
             .disabled(!hasExpansion)
+
+            if let htmlRender = activity.htmlRender {
+                T3InlineHtmlRenderCard(mode: .htmlRender(htmlRender))
+                    .padding(.top, T3Spacing.sm)
+            } else if let mcpApp = activity.mcpApp {
+                T3InlineHtmlRenderCard(mode: .mcpApp(mcpApp))
+                    .padding(.top, T3Spacing.sm)
+            }
 
             if activity.toolOutputImageCount > 0, let itemId = activity.toolOutputItemId {
                 let resolvedThread = threadId ?? activity.toolOutputThreadId.map(ThreadID.init(rawValue:))
@@ -133,17 +142,23 @@ struct ActivityRow: View {
             if !activity.changedFiles.isEmpty {
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(Array(activity.changedFiles.enumerated()), id: \.offset) { _, file in
-                        HStack(spacing: 6) {
-                            Image(systemName: "doc.text")
-                                .font(.system(size: 9))
-                                .foregroundStyle(T3Color.textTertiary)
-                            Text(file)
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(T3Color.textSecondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                        Button {
+                            onOpenFileReference?(file, nil)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: DocumentPreviewClassifier.classify(fileName: file, mimeType: nil).systemIconName)
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(onOpenFileReference != nil ? T3Color.primary : T3Color.textTertiary)
+                                Text(file)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(onOpenFileReference != nil ? T3Color.primary : T3Color.textSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                         }
+                        .buttonStyle(.plain)
+                        .disabled(onOpenFileReference == nil)
                     }
                 }
             }

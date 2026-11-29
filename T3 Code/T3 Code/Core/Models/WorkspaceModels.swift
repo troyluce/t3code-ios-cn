@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 // MARK: - Snooze & Lifecycle
@@ -268,20 +269,74 @@ struct WorkspaceEntry: Identifiable, Hashable, Sendable {
         (name as NSString).pathExtension.lowercased()
     }
 
+    var previewKind: DocumentPreviewKind {
+        DocumentPreviewClassifier.classify(fileName: name, mimeType: nil)
+    }
+
     var isMarkdown: Bool {
-        ["md", "markdown", "mdx"].contains(fileExtension)
+        previewKind == .markdown
     }
 
     var isTabular: Bool {
-        ["csv", "tsv"].contains(fileExtension)
+        previewKind == .tabular
     }
 
     var isImage: Bool {
-        ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "heic"].contains(fileExtension)
+        previewKind == .image
     }
 
     var isHTML: Bool {
-        ["html", "htm"].contains(fileExtension)
+        previewKind == .html
+    }
+
+    var isPDF: Bool {
+        previewKind == .pdf
+    }
+
+    var isOfficeOrRichDocument: Bool {
+        previewKind == .officeOrRich
+    }
+
+    var isVideo: Bool {
+        previewKind == .video
+    }
+
+    var isAudio: Bool {
+        previewKind == .audio
+    }
+
+    var isArchive: Bool {
+        previewKind == .archive
+    }
+
+    var isNotebook: Bool {
+        previewKind == .ipynb
+    }
+
+    var isMermaid: Bool {
+        previewKind == .mermaid
+    }
+
+    var needsBinaryAssetFetch: Bool {
+        switch previewKind {
+        case .pdf, .officeOrRich, .video, .audio, .archive, .binary:
+            return true
+        default:
+            return false
+        }
+    }
+
+    var supportsRenderedToggle: Bool {
+        switch previewKind {
+        case .markdown, .tabular, .html, .ipynb, .mermaid:
+            return true
+        default:
+            return false
+        }
+    }
+
+    var systemIconName: String {
+        previewKind.systemIconName
     }
 }
 
@@ -1104,5 +1159,456 @@ nonisolated enum MarkdownImageExtractor {
             src = inside
         }
         return (MarkdownImageDescriptor(alt: alt, rawSource: src), text.index(after: pCursor))
+    }
+}
+
+// MARK: - Unified Document, Web & MCP App Preview Models (Android 2.4.0 Parity)
+
+enum DocumentPreviewKind: String, Hashable, Sendable {
+    case html
+    case markdown
+    case pdf
+    case officeOrRich
+    case tabular
+    case image
+    case video
+    case audio
+    case archive
+    case ipynb
+    case mermaid
+    case text
+    case binary
+
+    var systemIconName: String {
+        switch self {
+        case .html: "globe"
+        case .markdown: "doc.richtext"
+        case .pdf: "doc.viewfinder"
+        case .officeOrRich: "doc.text.image"
+        case .tabular: "tablecells"
+        case .image: "photo"
+        case .video: "film"
+        case .audio: "waveform"
+        case .archive: "doc.zipper"
+        case .ipynb: "book.pages"
+        case .mermaid: "point.3.connected.trianglepath.dotted"
+        case .text: "doc.text"
+        case .binary: "doc"
+        }
+    }
+
+    var badgeLabel: String {
+        switch self {
+        case .html: "网页预览"
+        case .markdown: "Markdown"
+        case .pdf: "PDF 文档"
+        case .officeOrRich: "办公文档"
+        case .tabular: "数据表格"
+        case .image: "图片"
+        case .video: "视频"
+        case .audio: "音频"
+        case .archive: "压缩包"
+        case .ipynb: "Notebook"
+        case .mermaid: "流程图"
+        case .text: "源码文本"
+        case .binary: "二进制文件"
+        }
+    }
+}
+
+nonisolated enum DocumentPreviewClassifier {
+    private static let imageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "heic", "heif", "avif"
+    ]
+    private static let videoExtensions: Set<String> = [
+        "mp4", "mov", "m4v", "webm", "avi", "mkv"
+    ]
+    private static let audioExtensions: Set<String> = [
+        "mp3", "m4a", "wav", "aac", "ogg", "flac", "opus"
+    ]
+    private static let officeExtensions: Set<String> = [
+        "docx", "doc", "xlsx", "xls", "pptx", "ppt", "rtf",
+        "pages", "numbers", "key", "odt", "ods", "odp", "epub"
+    ]
+    private static let archiveExtensions: Set<String> = [
+        "zip", "tar", "gz", "tgz", "jar", "7z", "rar", "bz2", "xz"
+    ]
+    private static let textExtensions: Set<String> = [
+        "txt", "log", "json", "jsonc", "jsonl", "ndjson", "yaml", "yml", "toml",
+        "ini", "conf", "config", "env", "xml", "plist", "css", "scss", "sass", "less",
+        "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "py", "pyi", "rb", "go",
+        "rs", "swift", "kt", "kts", "java", "c", "h", "cc", "cpp", "hpp", "m", "mm",
+        "cs", "php", "sh", "bash", "zsh", "fish", "sql", "graphql", "gql", "vue",
+        "svelte", "r", "lua", "ex", "exs", "erl", "hs", "clj", "dart", "diff", "patch",
+        "lock", "properties", "gradle", "rst", "tex", "astro", "dockerfile", "makefile"
+    ]
+    private static let extensionlessTextNames: Set<String> = [
+        "makefile", "gnumakefile", "dockerfile", "containerfile", "justfile",
+        "rakefile", "gemfile", "procfile", "brewfile", "caddyfile", "podfile",
+        "fastfile", "license", "licence", "readme", "changelog", "authors",
+        "notice", "codeowners", ".gitignore", ".gitattributes", ".editorconfig", ".env"
+    ]
+
+    static func classify(fileName: String, mimeType: String?) -> DocumentPreviewKind {
+        let baseMime = (mimeType ?? "")
+            .split(separator: ";", maxSplits: 1)
+            .first
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+        let cleanName = (fileName as NSString).lastPathComponent.lowercased()
+        let ext = (cleanName as NSString).pathExtension.lowercased()
+
+        // Explicit extension checks first when MIME is generic or text/plain
+        if ext == "pdf" || baseMime == "application/pdf" { return .pdf }
+        if ext == "html" || ext == "htm" || baseMime == "text/html" { return .html }
+        if ["md", "markdown", "mdx", "mdown", "mkd"].contains(ext)
+            || baseMime == "text/markdown" || baseMime == "text/x-markdown" {
+            return .markdown
+        }
+        if ["csv", "tsv"].contains(ext)
+            || baseMime == "text/csv" || baseMime == "text/tab-separated-values" {
+            return .tabular
+        }
+        if ext == "ipynb" || baseMime == "application/x-ipynb+json" {
+            return .ipynb
+        }
+        if ["mmd", "mermaid"].contains(ext) || baseMime == "text/vnd.mermaid" {
+            return .mermaid
+        }
+        if officeExtensions.contains(ext)
+            || baseMime.hasPrefix("application/vnd.openxmlformats-officedocument.")
+            || baseMime.hasPrefix("application/vnd.oasis.opendocument.")
+            || ["application/msword", "application/vnd.ms-excel", "application/vnd.ms-powerpoint",
+                "application/rtf", "text/rtf", "application/epub+zip"].contains(baseMime) {
+            return .officeOrRich
+        }
+        if imageExtensions.contains(ext) || baseMime.hasPrefix("image/") {
+            return .image
+        }
+        if videoExtensions.contains(ext) || (baseMime.hasPrefix("video/") && baseMime != "video/octet-stream") {
+            return .video
+        }
+        if audioExtensions.contains(ext) || baseMime.hasPrefix("audio/") {
+            return .audio
+        }
+        if archiveExtensions.contains(ext)
+            || ["application/zip", "application/x-zip-compressed", "application/x-tar",
+                "application/gzip", "application/x-gzip", "application/java-archive"].contains(baseMime) {
+            return .archive
+        }
+        if textExtensions.contains(ext)
+            || extensionlessTextNames.contains(cleanName)
+            || cleanName.hasPrefix(".env.")
+            || baseMime.hasPrefix("text/")
+            || ["application/json", "application/xml", "application/javascript",
+                "application/x-javascript", "application/yaml", "application/x-yaml",
+                "application/toml", "application/sql"].contains(baseMime)
+            || baseMime.hasSuffix("+json")
+            || baseMime.hasSuffix("+xml") {
+            return .text
+        }
+        return .binary
+    }
+}
+
+struct HtmlRenderDescriptor: Identifiable, Hashable, Sendable {
+    let attachmentId: String
+    let title: String
+    let height: Int
+
+    var id: String { attachmentId }
+
+    var clampedHeight: Int {
+        min(2000, max(80, height))
+    }
+
+    var fileName: String {
+        let cleaned = title
+            .replacingOccurrences(of: #"[\\/:*?"<>|\n\r\t]+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = String(cleaned.prefix(120)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (prefix.isEmpty ? "Page" : prefix) + ".html"
+    }
+}
+
+struct McpAppDescriptor: Identifiable, Hashable, Sendable {
+    let attachmentId: String
+    let server: String
+    let tool: String
+    let resourceUri: String
+
+    var id: String { attachmentId }
+
+    var displayTitle: String {
+        "\(server) · \(tool)"
+    }
+}
+
+enum MarkdownLinkAction: Equatable, Sendable {
+    case workspaceFile(path: String, line: Int?)
+    case webURL(url: URL, isLoopback: Bool)
+    case threadConversation(id: String)
+    case systemExternal(url: URL)
+}
+
+nonisolated enum MarkdownLinkClassifier {
+    static let customInternalScheme = "t3link"
+
+    private static let posixRoots: [String] = [
+        "/data/", "/home/", "/Users/", "/tmp/", "/var/", "/opt/", "/etc/",
+        "/mnt/", "/srv/", "/root/", "/usr/", "/private/", "/Volumes/",
+        "/workspace/", "/workspaces/", "/app/"
+    ]
+
+    static func encodeInternalLinkURL(rawTarget: String) -> URL? {
+        var comps = URLComponents()
+        comps.scheme = customInternalScheme
+        comps.host = "open"
+        comps.queryItems = [URLQueryItem(name: "target", value: rawTarget)]
+        return comps.url
+    }
+
+    static func decodeInternalLinkTarget(_ url: URL) -> String? {
+        guard url.scheme?.lowercased() == customInternalScheme else { return nil }
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        return comps?.queryItems?.first(where: { $0.name == "target" })?.value
+    }
+
+    static func isLoopbackHost(_ host: String?) -> Bool {
+        guard let h = host?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased(),
+              !h.isEmpty else { return false }
+        return h == "localhost" || h == "127.0.0.1" || h == "0.0.0.0" || h == "::1" || h.hasSuffix(".localhost")
+    }
+
+    static func rewriteLoopbackURL(_ url: URL, remoteServerURL: URL?) -> URL? {
+        guard isLoopbackHost(url.host),
+              let serverHost = remoteServerURL?.host,
+              !serverHost.isEmpty,
+              !isLoopbackHost(serverHost),
+              var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        comps.host = serverHost
+        return comps.url
+    }
+
+    static func classify(rawHref: String, workspaceRoot: String? = nil) -> MarkdownLinkAction? {
+        var trimmed = rawHref.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if let parsedURL = URL(string: trimmed),
+           let unwrapped = decodeInternalLinkTarget(parsedURL) {
+            trimmed = unwrapped.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let lower = trimmed.lowercased()
+
+        // 1. Conversation / thread deep links
+        if lower.hasPrefix("conversation://") {
+            let id = String(trimmed.dropFirst("conversation://".count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !id.isEmpty { return .threadConversation(id: id) }
+        }
+        if lower.hasPrefix("t3://thread/") {
+            let id = String(trimmed.dropFirst("t3://thread/".count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !id.isEmpty { return .threadConversation(id: id) }
+        }
+
+        // 2. HTTP / HTTPS web pages
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            if let direct = URL(string: trimmed), direct.host != nil {
+                return .webURL(url: direct, isLoopback: isLoopbackHost(direct.host))
+            }
+            var allowed = CharacterSet.urlQueryAllowed
+            allowed.insert(charactersIn: "[]#/:?&=+@!$'()*,;%-._~")
+            if let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: allowed),
+               let fallback = URL(string: encoded), fallback.host != nil {
+                return .webURL(url: fallback, isLoopback: isLoopbackHost(fallback.host))
+            }
+            return nil
+        }
+
+        // 3. System schemes (mailto, tel)
+        if lower.hasPrefix("mailto:") || lower.hasPrefix("tel:") {
+            if let sysURL = URL(string: trimmed) {
+                return .systemExternal(url: sysURL)
+            }
+            return nil
+        }
+
+        // 4. `file://` URLs (including `#L123-L145` or `:123` line anchors and UTF-8 Chinese paths)
+        if lower.hasPrefix("file://") {
+            var withoutScheme = String(trimmed.dropFirst("file://".count))
+            if withoutScheme.lowercased().hasPrefix("localhost/") {
+                withoutScheme = String(withoutScheme.dropFirst("localhost".count))
+            }
+            let (cleanPath, line) = splitPathAndLineAnchor(withoutScheme)
+            let decoded = cleanPath.removingPercentEncoding ?? cleanPath
+            guard !decoded.isEmpty else { return nil }
+            let normalized = resolveAgainstWorkspace(path: decoded, workspaceRoot: workspaceRoot)
+            return .workspaceFile(path: normalized, line: line)
+        }
+
+        // Reject other unknown URI schemes (e.g., javascript:, data:)
+        if let colonRange = trimmed.range(of: #"^[A-Za-z][A-Za-z0-9+.-]*://"#, options: .regularExpression) {
+            _ = colonRange
+            return nil
+        }
+
+        // 5. Bare absolute or relative workspace file paths
+        let (rawPathPart, anchorLine) = splitPathAndLineAnchor(trimmed)
+        let decodedPath = (rawPathPart.removingPercentEncoding ?? rawPathPart)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !decodedPath.isEmpty, !decodedPath.hasPrefix("#") else { return nil }
+
+        if decodedPath.hasPrefix("/") {
+            let matchesKnownRoot = posixRoots.contains { decodedPath.hasPrefix($0) }
+                || (workspaceRoot.map { !$0.isEmpty && decodedPath.hasPrefix($0) } ?? false)
+            let hasExt = !((decodedPath as NSString).pathExtension.isEmpty)
+            if matchesKnownRoot || hasExt {
+                let normalized = resolveAgainstWorkspace(path: decodedPath, workspaceRoot: workspaceRoot)
+                return .workspaceFile(path: normalized, line: anchorLine)
+            }
+            return nil
+        }
+
+        // Relative path (e.g. `./preview.html`, `docs/report.pdf`, `操作手册.docx`)
+        var rel = decodedPath
+        while rel.hasPrefix("./") {
+            rel = String(rel.dropFirst(2))
+        }
+        let ext = (rel as NSString).pathExtension.lowercased()
+        let baseName = (rel as NSString).lastPathComponent.lowercased()
+        if !ext.isEmpty || rel.contains("/") || ["makefile", "dockerfile", "readme", "license"].contains(baseName) {
+            return .workspaceFile(path: rel, line: anchorLine)
+        }
+        return nil
+    }
+
+    static func resolveAgainstWorkspace(path: String, workspaceRoot: String?) -> String {
+        guard let root = workspaceRoot?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !root.isEmpty else {
+            return path
+        }
+        let cleanRoot = root.hasSuffix("/") ? String(root.dropLast()) : root
+        if path == cleanRoot {
+            return ""
+        }
+        if path.hasPrefix(cleanRoot + "/") {
+            return String(path.dropFirst(cleanRoot.count + 1))
+        }
+        return path
+    }
+
+    private static func splitPathAndLineAnchor(_ raw: String) -> (path: String, line: Int?) {
+        var working = raw
+        var extractedLine: Int?
+
+        if let hashIdx = working.firstIndex(of: "#") {
+            let fragment = String(working[working.index(after: hashIdx)...])
+            working = String(working[..<hashIdx])
+            // Matches `#L123`, `#L123-L145`, `#123`
+            let digits = fragment
+                .trimmingCharacters(in: CharacterSet(charactersIn: "Ll"))
+                .prefix(while: { $0.isNumber })
+            if let num = Int(digits), num > 0 {
+                extractedLine = num
+            }
+        }
+
+        if let qIdx = working.firstIndex(of: "?") {
+            working = String(working[..<qIdx])
+        }
+
+        // Check trailing `:line` or `:line:col`
+        if extractedLine == nil,
+           let match = working.range(of: #":(\d+)(?::\d+|-\d+)?$"#, options: .regularExpression) {
+            let suffix = String(working[working.index(after: match.lowerBound)..<working.endIndex])
+            let digits = suffix.prefix(while: { $0.isNumber })
+            if let num = Int(digits), num > 0 {
+                extractedLine = num
+                working = String(working[..<match.lowerBound])
+            }
+        }
+
+        return (working, extractedLine)
+    }
+}
+
+nonisolated enum MultiEncodingTextDecoder {
+    static func decode(_ data: Data, maxBytes: Int = 1_048_576) -> (text: String, truncated: Bool)? {
+        guard !data.isEmpty else { return ("", false) }
+        let truncated = data.count > maxBytes
+        let slice = truncated ? Data(data.prefix(maxBytes)) : data
+
+        // Reject obvious binary files containing NUL bytes (except UTF-16 BOM/text)
+        let prefixSample = slice.prefix(4096)
+        let hasUTF16BOM = slice.starts(with: [0xFF, 0xFE]) || slice.starts(with: [0xFE, 0xFF])
+        if !hasUTF16BOM && prefixSample.contains(0x00) {
+            return nil
+        }
+
+        if let utf8 = String(data: slice, encoding: .utf8) {
+            return (utf8, truncated)
+        }
+
+        // GB18030 (superset of GBK & GB2312) — matches Android `FILE_PREVIEW_ENCODINGS = ["utf-8", "gb18030"]`
+        let gb18030Raw = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(0x0632))
+        let gb18030Encoding = String.Encoding(rawValue: gb18030Raw)
+        if let gbText = String(data: slice, encoding: gb18030Encoding) {
+            return (gbText, truncated)
+        }
+
+        if hasUTF16BOM, let utf16 = String(data: slice, encoding: .utf16) {
+            return (utf16, truncated)
+        }
+
+        if let latin = String(data: slice, encoding: .isoLatin1) {
+            return (latin, truncated)
+        }
+        return nil
+    }
+}
+
+nonisolated enum NotebookPreviewParser {
+    static func renderMarkdown(from data: Data) -> String? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let cells = root["cells"] as? [[String: Any]], !cells.isEmpty else {
+            return nil
+        }
+        var sections: [String] = []
+        for (idx, cell) in cells.enumerated() {
+            let cellType = (cell["cell_type"] as? String) ?? "code"
+            let sourceText = joinLines(cell["source"])
+            if cellType == "markdown" {
+                if !sourceText.isEmpty {
+                    sections.append(sourceText)
+                }
+            } else {
+                var block = "```python\n# In [\(idx + 1)]:\n\(sourceText)\n```"
+                if let outputs = cell["outputs"] as? [[String: Any]], !outputs.isEmpty {
+                    let renderedOutputs = outputs.compactMap { out -> String? in
+                        let text = joinLines(out["text"])
+                        if !text.isEmpty { return text }
+                        if let dataDict = out["data"] as? [String: Any] {
+                            let plain = joinLines(dataDict["text/plain"])
+                            if !plain.isEmpty { return plain }
+                        }
+                        return nil
+                    }.joined(separator: "\n")
+                    if !renderedOutputs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        block += "\n\n```text\n\(renderedOutputs)\n```"
+                    }
+                }
+                sections.append(block)
+            }
+        }
+        return sections.joined(separator: "\n\n---\n\n")
+    }
+
+    private static func joinLines(_ raw: Any?) -> String {
+        if let str = raw as? String { return str }
+        if let arr = raw as? [String] { return arr.joined() }
+        return ""
     }
 }

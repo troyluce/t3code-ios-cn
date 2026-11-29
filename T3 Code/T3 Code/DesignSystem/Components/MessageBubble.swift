@@ -44,7 +44,7 @@ struct MessageBubble: View {
 
             if role == .user {
                 if !text.isEmpty {
-                    if text.contains("![") {
+                    if text.contains("![") || text.contains("](") || text.contains("http://") || text.contains("https://") || text.contains("`") {
                         MarkdownText(
                             source: text,
                             baseFont: textFont,
@@ -179,7 +179,11 @@ struct MessageBubble: View {
             HStack(spacing: T3Spacing.sm) {
                 ForEach(items) { att in
                     if att.isFileAttachment {
-                        ChatFileAttachmentChip(attachment: att)
+                        ChatFileAttachmentChip(
+                            attachment: att,
+                            threadId: threadId,
+                            workspaceRoot: workspaceRoot
+                        )
                     } else {
                         ChatImageThumbnailView(attachment: att)
                     }
@@ -189,23 +193,31 @@ struct MessageBubble: View {
     }
 }
 
-// MARK: - File Attachment Chip with Download & Share
+// MARK: - File Attachment Chip with In-App Document/Web Preview & Share
 
 private struct ChatFileAttachmentChip: View {
     @Environment(AppEnvironment.self) private var env: AppEnvironment?
     let attachment: ChatImageAttachment
-    @State private var isOpening: Bool = false
+    var threadId: ThreadID? = nil
+    var workspaceRoot: String? = nil
+
+    @State private var showPreviewSheet: Bool = false
+    @State private var isSharing: Bool = false
+
+    private var kind: DocumentPreviewKind {
+        DocumentPreviewClassifier.classify(fileName: attachment.name, mimeType: attachment.mimeType)
+    }
 
     var body: some View {
         Button {
-            Task { await openOrShare() }
+            showPreviewSheet = true
         } label: {
             HStack(spacing: 6) {
-                if isOpening {
+                if isSharing {
                     ProgressView().controlSize(.mini)
                 } else {
-                    Image(systemName: "doc.fill")
-                        .font(.caption)
+                    Image(systemName: kind.systemIconName)
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(T3Color.primary)
                 }
                 VStack(alignment: .leading, spacing: 1) {
@@ -213,7 +225,7 @@ private struct ChatFileAttachmentChip: View {
                         .font(T3Typography.caption.weight(.medium))
                         .foregroundStyle(T3Color.textPrimary)
                         .lineLimit(1)
-                    Text(attachment.formattedSize)
+                    Text("\(kind.badgeLabel) · \(attachment.formattedSize)")
                         .font(.system(size: 10))
                         .foregroundStyle(T3Color.textTertiary)
                 }
@@ -227,13 +239,32 @@ private struct ChatFileAttachmentChip: View {
             )
         }
         .buttonStyle(.plain)
-        .disabled(isOpening)
+        .contextMenu {
+            Button {
+                showPreviewSheet = true
+            } label: {
+                Label("预览文件", systemImage: "eye")
+            }
+            Button {
+                Task { await exportAndShare() }
+            } label: {
+                Label("分享或存储到文件", systemImage: "square.and.arrow.up")
+            }
+        }
+        .sheet(isPresented: $showPreviewSheet) {
+            T3UniversalAttachmentPreviewSheet(
+                attachment: attachment,
+                threadId: threadId,
+                workspaceRoot: workspaceRoot
+            )
+            .environment(env)
+        }
     }
 
-    private func openOrShare() async {
-        guard let client = env?.client, !isOpening else { return }
-        await MainActor.run { isOpening = true }
-        defer { Task { @MainActor in isOpening = false } }
+    private func exportAndShare() async {
+        guard let client = env?.client, !isSharing else { return }
+        await MainActor.run { isSharing = true }
+        defer { Task { @MainActor in isSharing = false } }
         guard let data = try? await client.fetchChatAttachmentData(attachment) else { return }
         let safeName = attachment.name.isEmpty ? "attachment-\(attachment.id)" : (attachment.name as NSString).lastPathComponent
         let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(safeName)
@@ -536,7 +567,7 @@ struct CodeBlockView: View {
     }
 
     private var isPreviewableLanguage: Bool {
-        ["html", "htm", "svg", "markdown", "md"].contains(normalizedLang)
+        ["html", "htm", "svg", "markdown", "md", "mermaid", "mmd", "csv", "tsv"].contains(normalizedLang)
     }
 
     var body: some View {
@@ -619,8 +650,34 @@ struct CodeBlockView: View {
                     }
                 }
                 .environment(env)
+            } else if ["mermaid", "mmd"].contains(normalizedLang) {
+                NavigationStack {
+                    T3MermaidDiagramView(mermaidSource: code)
+                        .navigationTitle("流程图预览")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("关闭") { showPreviewSheet = false }
+                            }
+                        }
+                }
+            } else if ["csv", "tsv"].contains(normalizedLang) {
+                NavigationStack {
+                    T3DelimitedTableView(
+                        contents: code,
+                        delimiter: normalizedLang == "tsv" ? "\t" : ","
+                    )
+                    .background(T3Color.surfaceGrouped)
+                    .navigationTitle("表格预览")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("关闭") { showPreviewSheet = false }
+                        }
+                    }
+                }
             } else {
-                HTMLPreviewSheet(title: "代码块预览", htmlSource: code)
+                HTMLPreviewSheet(title: "网页代码块预览", htmlSource: code)
             }
         }
     }

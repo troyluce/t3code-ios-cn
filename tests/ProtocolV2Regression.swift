@@ -262,5 +262,101 @@ struct ProtocolV2Regression {
         precondition(collapsedActs.first?.toolOutputImageCount == 1)
         precondition(collapsedActs.first?.toolOutputItemId == "tool-img-1")
         print("PASS: UnifiedDiffParser, ANSITextSanitizer, MarkdownImageExtractor and tool-output-image projection")
+
+        // html_render & t3McpApp dynamic_tool projection + document & link preview classification
+        let htmlRenderToolItem: [String: Any] = [
+            "id": "tool-html-1",
+            "type": "dynamic_tool",
+            "title": "渲染统计图表",
+            "status": "completed",
+            "output": "Created At: 2026-11-29\nCommand output:\n{\"htmlRender\":{\"attachmentId\":\"att-html-99\",\"title\":\"Q4 营收趋势图\",\"height\":460}}",
+            "startedAt": date
+        ]
+        let mcpAppToolItem: [String: Any] = [
+            "id": "tool-mcp-1",
+            "type": "dynamic_tool",
+            "title": "交互式看板",
+            "status": "completed",
+            "output": [
+                "structuredContent": [
+                    "t3McpApp": [
+                        "attachmentId": "att-mcp-77",
+                        "server": "analytics",
+                        "tool": "render_board",
+                        "resourceUri": "ui://analytics/board"
+                    ]
+                ]
+            ],
+            "startedAt": date
+        ]
+        var projWithRichTools = projection
+        projWithRichTools["turnItems"] = [htmlRenderToolItem, mcpAppToolItem]
+        let normRichSnap = try adapter.streamItem(
+            ["kind": "snapshot", "snapshotSequence": 6, "projection": projWithRichTools],
+            method: "orchestration.subscribeThread",
+            input: input
+        )!
+        guard case .snapshot(let richDetail, _) = try ThreadStreamItem.decode(from: normRichSnap) else {
+            fatalError("Missing htmlRender / mcpApp projection")
+        }
+        let richActs = RenderableActivity.collapse(richDetail.activities)
+        let hrAct = richActs.first { $0.id == "tool-html-1" }
+        precondition(hrAct?.htmlRender?.attachmentId == "att-html-99")
+        precondition(hrAct?.htmlRender?.title == "Q4 营收趋势图")
+        precondition(hrAct?.htmlRender?.height == 460)
+        precondition(hrAct?.htmlRender?.fileName == "Q4 营收趋势图.html")
+
+        let mcpAct = richActs.first { $0.id == "tool-mcp-1" }
+        precondition(mcpAct?.mcpApp?.attachmentId == "att-mcp-77")
+        precondition(mcpAct?.mcpApp?.server == "analytics")
+        precondition(mcpAct?.mcpApp?.tool == "render_board")
+
+        // DocumentPreviewClassifier checks
+        precondition(DocumentPreviewClassifier.classify(fileName: "preview.html", mimeType: "text/plain") == .html)
+        precondition(DocumentPreviewClassifier.classify(fileName: "软著操作手册.docx", mimeType: "application/octet-stream") == .officeOrRich)
+        precondition(DocumentPreviewClassifier.classify(fileName: "架构汇报.pptx", mimeType: nil) == .officeOrRich)
+        precondition(DocumentPreviewClassifier.classify(fileName: "报表.xlsx", mimeType: nil) == .officeOrRich)
+        precondition(DocumentPreviewClassifier.classify(fileName: "论文.pdf", mimeType: "application/pdf") == .pdf)
+        precondition(DocumentPreviewClassifier.classify(fileName: "analysis.ipynb", mimeType: "application/json") == .ipynb)
+        precondition(DocumentPreviewClassifier.classify(fileName: "flow.mmd", mimeType: nil) == .mermaid)
+        precondition(DocumentPreviewClassifier.classify(fileName: "metrics.csv", mimeType: "text/csv") == .tabular)
+        precondition(DocumentPreviewClassifier.classify(fileName: "demo.mp4", mimeType: "video/mp4") == .video)
+        precondition(DocumentPreviewClassifier.classify(fileName: "speech.mp3", mimeType: "audio/mpeg") == .audio)
+        precondition(DocumentPreviewClassifier.classify(fileName: "bundle.zip", mimeType: "application/zip") == .archive)
+
+        // MarkdownLinkClassifier checks (Chinese file:// paths, line anchors, relative docs, loopback URL rewrite)
+        let encodedChineseHref = "file:///tmp/fixture/docs/%E6%93%8D%E4%BD%9C%E6%89%8B%E5%86%8C.docx"
+        precondition(
+            MarkdownLinkClassifier.classify(rawHref: encodedChineseHref, workspaceRoot: "/tmp/fixture")
+            == .workspaceFile(path: "docs/操作手册.docx", line: nil)
+        )
+        let wrappedInternal = MarkdownLinkClassifier.encodeInternalLinkURL(rawTarget: "file:///tmp/fixture/src/App.swift#L42-L55")!
+        precondition(
+            MarkdownLinkClassifier.classify(rawHref: wrappedInternal.absoluteString, workspaceRoot: "/tmp/fixture")
+            == .workspaceFile(path: "src/App.swift", line: 42)
+        )
+        precondition(
+            MarkdownLinkClassifier.classify(rawHref: "./dist/preview.html", workspaceRoot: "/tmp/fixture")
+            == .workspaceFile(path: "dist/preview.html", line: nil)
+        )
+        if case .webURL(let loURL, let isLoop) = MarkdownLinkClassifier.classify(rawHref: "http://localhost:5173/settings?tab=1") {
+            precondition(isLoop == true)
+            let rewritten = MarkdownLinkClassifier.rewriteLoopbackURL(loURL, remoteServerURL: URL(string: "http://192.168.100.240:3773"))
+            precondition(rewritten?.absoluteString == "http://192.168.100.240:5173/settings?tab=1")
+        } else {
+            fatalError("Expected loopback web URL")
+        }
+
+        // GB18030 Chinese fallback decoding & Jupyter Notebook parsing
+        let gbBytes = Data([0xC8, 0xED, 0xD6, 0xF8, 0xCE, 0xC4, 0xB5, 0xB5]) // "软著文档" in GBK/GB18030
+        let decodedGB = MultiEncodingTextDecoder.decode(gbBytes)
+        precondition(decodedGB?.text == "软著文档")
+
+        let ipynbJSON = """
+        {"cells":[{"cell_type":"markdown","source":["# 实验报告"]},{"cell_type":"code","source":["print(42)"],"outputs":[{"text":["42\\n"]}]}]}
+        """.data(using: .utf8)!
+        let renderedNB = NotebookPreviewParser.renderMarkdown(from: ipynbJSON)
+        precondition(renderedNB != nil && renderedNB!.contains("# 实验报告") && renderedNB!.contains("print(42)"))
+        print("PASS: html_render, t3McpApp, DocumentPreviewClassifier, MarkdownLinkClassifier, GB18030 & Notebook preview")
     }
 }

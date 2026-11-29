@@ -48,6 +48,13 @@ final class AppEnvironment {
         self.sessionState = bootstrap.sessionState
     }
 
+    var serverURL: URL? {
+        if case .configured(let url) = sessionState {
+            return url
+        }
+        return savedProfiles.first(where: { $0.id == activeProfileID })?.serverURL
+    }
+
     var activeServerDisplayName: String {
         if let id = activeProfileID,
            let profile = savedProfiles.first(where: { $0.id == id }) {
