@@ -89,8 +89,16 @@ struct ThreadView: View {
                 threadShell: threadShell,
                 onOpenFileReference: { path, line in
                     directPreviewFileTarget = DetectedFileReference(path: path, line: line)
+                },
+                onRetryLoad: {
+                    Task {
+                        if let client = env.client {
+                            await store.retry(client: client)
+                        }
+                    }
                 }
             )
+            .id(threadShell.id)
 
             actionablePanels
 
@@ -99,11 +107,19 @@ struct ThreadView: View {
         .background(T3Color.surfaceGrouped)
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
-        .task {
+        .task(id: threadShell.id) {
             guard let client = env.client else { return }
             await store.start(client: client)
-            await refreshGitStatus()
-            await env.refreshHostResources()
+            // Defer secondary metadata RPCs until the thread snapshot arrives (or 650ms cap)
+            // so `orchestration.subscribeThread` gets full remote WebSocket priority first.
+            for _ in 0..<13 {
+                if store.hasReceivedLiveSnapshot || Task.isCancelled { break }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            guard !Task.isCancelled else { return }
+            async let gitRefresh: Void = refreshGitStatus()
+            async let hostRefresh: Void = env.refreshHostResources()
+            _ = await (gitRefresh, hostRefresh)
         }
         .onDisappear {
             Task { await store.stop() }

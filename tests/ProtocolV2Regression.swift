@@ -358,5 +358,33 @@ struct ProtocolV2Regression {
         let renderedNB = NotebookPreviewParser.renderMarkdown(from: ipynbJSON)
         precondition(renderedNB != nil && renderedNB!.contains("# 实验报告") && renderedNB!.contains("print(42)"))
         print("PASS: html_render, t3McpApp, DocumentPreviewClassifier, MarkdownLinkClassifier, GB18030 & Notebook preview")
+
+        // Fast ISO8601 UTC parser & chunk coalescing checks
+        let parsedUTCFrac = ISO8601Decoder.parse("2026-12-03T02:28:51.456Z")
+        let parsedUTCWhole = ISO8601Decoder.parse("2026-12-03T02:28:51Z")
+        let parsedOffset = ISO8601Decoder.parse("2026-12-03T10:28:51+08:00")
+        precondition(parsedUTCFrac != nil && parsedUTCWhole != nil && parsedOffset != nil)
+        precondition(abs(parsedUTCFrac!.timeIntervalSince(parsedUTCWhole!) - 0.456) < 0.001)
+        precondition(abs(parsedUTCWhole!.timeIntervalSince(parsedOffset!)) < 0.001)
+
+        var msgStep1 = finished
+        msgStep1["text"] = "Stream delta 1"
+        msgStep1["streaming"] = true
+        var msgStep2 = finished
+        msgStep2["text"] = "Stream delta 1 + 2 final"
+        msgStep2["streaming"] = false
+        let burstChunk: [Any] = [
+            ["kind": "event", "sequence": 7, "event": ["type": "message.updated", "payload": msgStep1, "occurredAt": date]],
+            ["kind": "event", "sequence": 8, "event": ["type": "message.updated", "payload": msgStep2, "occurredAt": date]]
+        ]
+        let coalesced = try adapter.streamChunk(burstChunk, method: "orchestration.subscribeThread", input: input)
+        precondition(coalesced.count == 1)
+        guard case .snapshot(let burstDetail, let burstSeq) = try ThreadStreamItem.decode(from: coalesced[0]) else {
+            fatalError("Missing coalesced burst snapshot")
+        }
+        precondition(burstSeq == 8)
+        precondition(burstDetail.messages.first?.text == "Stream delta 1 + 2 final")
+        precondition(burstDetail.messages.first?.streaming == false)
+        print("PASS: Fast UTC ISO8601 parser, zero-roundtrip ThreadDetail decode & streamChunk coalescing")
     }
 }

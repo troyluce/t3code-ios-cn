@@ -10,6 +10,68 @@ struct ThreadDiffChange: Identifiable, Hashable {
     let createdAt: Date
 }
 
+enum ThreadTimelineRow: Identifiable, Equatable {
+    case message(Message)
+    case activity(RenderableActivity)
+
+    var id: String {
+        switch self {
+        case .message(let m): return "msg:" + m.id.rawValue
+        case .activity(let a): return "act:" + a.id
+        }
+    }
+
+    var createdAt: Date {
+        switch self {
+        case .message(let m): return m.createdAt
+        case .activity(let a): return a.createdAt
+        }
+    }
+
+    var sortRank: Int {
+        switch self {
+        case .activity: return 0
+        case .message: return 1
+        }
+    }
+}
+
+/// In-memory LRU snapshot cache so reopening recently visited remote threads renders in 0ms
+/// while fresh server state syncs silently in the background.
+final class ThreadDetailMemoryCache: @unchecked Sendable {
+    static let shared = ThreadDetailMemoryCache()
+
+    private let lock = NSLock()
+    private var storage: [ThreadID: ThreadDetail] = [:]
+    private var order: [ThreadID] = []
+    private let capacity = 24
+
+    func detail(for threadId: ThreadID) -> ThreadDetail? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage[threadId]
+    }
+
+    func store(_ detail: ThreadDetail) {
+        lock.lock()
+        defer { lock.unlock() }
+        storage[detail.id] = detail
+        order.removeAll { $0 == detail.id }
+        order.append(detail.id)
+        while order.count > capacity {
+            let evicted = order.removeFirst()
+            storage.removeValue(forKey: evicted)
+        }
+    }
+
+    func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        storage.removeAll()
+        order.removeAll()
+    }
+}
+
 @Observable
 final class ThreadStore {
     let threadId: ThreadID
@@ -18,6 +80,8 @@ final class ThreadStore {
     var session: OrchestrationSession?
     var proposedPlans: [ProposedPlan] = []
     var activities: [ThreadActivity] = []
+    var collapsedActivities: [RenderableActivity] = []
+    var timelineRows: [ThreadTimelineRow] = []
     var pendingApprovals: [PendingApproval] = []
     var pendingUserInputs: [PendingUserInput] = []
     var queuedRuns: [QueuedRunItem] = []
@@ -25,26 +89,87 @@ final class ThreadStore {
     var pendingSecretRequests: [PendingSecretRequest] = []
     var lastError: String?
     var isSending: Bool = false
+    var isLoadingInitial: Bool = true
+    var isSyncingFromCache: Bool = false
+    var hasReceivedLiveSnapshot: Bool = false
+    var loadStalled: Bool = false
+    /// Incremented on cache hydration and initial live snapshot so the timeline jumps to bottom.
+    var snapshotRevision: Int = 0
+    /// Incremented when the user dispatches a message so the timeline jumps to bottom immediately.
+    var latestUserSendRevision: Int = 0
 
     private var subscription: StreamSubscription?
+    private var stallTimerTask: Task<Void, Never>?
     private weak var client: T3Client?
 
     init(threadId: ThreadID) {
         self.threadId = threadId
+        if let cached = ThreadDetailMemoryCache.shared.detail(for: threadId) {
+            self.detail = cached
+            self.messages = cached.messages.sorted { $0.createdAt < $1.createdAt }
+            self.session = cached.session
+            self.proposedPlans = cached.proposedPlans
+            self.activities = cached.activities
+            self.queuedRuns = cached.queuedRuns
+            self.subagents = cached.subagents
+            self.pendingSecretRequests = cached.pendingSecretRequests
+            self.isLoadingInitial = false
+            self.isSyncingFromCache = true
+            self.snapshotRevision = 1
+            self.rebuildDerivedTimeline()
+            self.pendingApprovals = PendingDerivation.pendingApprovals(from: cached.activities)
+            self.pendingUserInputs = PendingDerivation.pendingUserInputs(from: cached.activities)
+        }
     }
 
     func start(client: T3Client) async {
         self.client = client
-        subscription = try? await client.subscribeThread(threadId: threadId) { item in
-            Task { @MainActor [weak self] in
-                self?.handle(item: item)
+        await MainActor.run {
+            self.loadStalled = false
+            if self.detail == nil {
+                self.isLoadingInitial = true
+            } else {
+                self.isSyncingFromCache = true
+            }
+            self.scheduleStallNotice()
+        }
+        do {
+            subscription = try await client.subscribeThread(threadId: threadId) { item in
+                Task { @MainActor [weak self] in
+                    self?.handle(item: item)
+                }
+            }
+        } catch {
+            await MainActor.run {
+                self.isLoadingInitial = false
+                self.isSyncingFromCache = false
+                self.lastError = ChineseLocalization.errorDescription(error)
             }
         }
     }
 
+    func retry(client: T3Client) async {
+        await stop()
+        await start(client: client)
+    }
+
     func stop() async {
+        stallTimerTask?.cancel()
+        stallTimerTask = nil
         if let sub = subscription { await sub.cancel() }
         subscription = nil
+    }
+
+    @MainActor
+    private func scheduleStallNotice() {
+        stallTimerTask?.cancel()
+        stallTimerTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 7_500_000_000)
+            guard let self, !Task.isCancelled else { return }
+            if self.isLoadingInitial {
+                self.loadStalled = true
+            }
+        }
     }
 
     var latestProposedPlan: ProposedPlan? {
@@ -61,13 +186,11 @@ final class ThreadStore {
     }
 
     var activeActivityTitle: String? {
-        let rendered = RenderableActivity.collapse(activities)
-        return rendered.last(where: { $0.isInProgress })?.title
+        collapsedActivities.last(where: { $0.isInProgress })?.title
     }
 
     var diffChanges: [ThreadDiffChange] {
-        let rendered = RenderableActivity.collapse(activities)
-        return rendered
+        collapsedActivities
             .filter { !$0.changedFiles.isEmpty }
             .map {
                 ThreadDiffChange(
@@ -99,7 +222,10 @@ final class ThreadStore {
             return
         }
 
-        await MainActor.run { self.isSending = true }
+        await MainActor.run {
+            self.isSending = true
+            self.latestUserSendRevision += 1
+        }
         defer { Task { @MainActor in self.isSending = false } }
 
         do {
@@ -284,6 +410,11 @@ final class ThreadStore {
     private func handle(item: ThreadStreamItem) {
         switch item {
         case .snapshot(let detail, _):
+            let wasFirstLiveSnapshot = !hasReceivedLiveSnapshot
+            stallTimerTask?.cancel()
+            stallTimerTask = nil
+            ThreadDetailMemoryCache.shared.store(detail)
+
             self.detail = detail
             self.messages = detail.messages.sorted { $0.createdAt < $1.createdAt }
             self.session = detail.session
@@ -292,10 +423,36 @@ final class ThreadStore {
             self.queuedRuns = detail.queuedRuns
             self.subagents = detail.subagents
             self.pendingSecretRequests = detail.pendingSecretRequests
+            self.isLoadingInitial = false
+            self.isSyncingFromCache = false
+            self.hasReceivedLiveSnapshot = true
+            self.loadStalled = false
+            rebuildDerivedTimeline()
             recomputePending()
+            if wasFirstLiveSnapshot {
+                self.snapshotRevision += 1
+            }
         case .event(let event):
             apply(event)
         }
+    }
+
+    private func rebuildDerivedTimeline() {
+        let collapsed = RenderableActivity.collapse(activities)
+        collapsedActivities = collapsed
+        var merged: [ThreadTimelineRow] = []
+        merged.reserveCapacity(collapsed.count + messages.count)
+        for act in collapsed {
+            merged.append(.activity(act))
+        }
+        for msg in messages {
+            merged.append(.message(msg))
+        }
+        merged.sort { lhs, rhs in
+            if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+            return lhs.sortRank < rhs.sortRank
+        }
+        timelineRows = merged
     }
 
     @MainActor
@@ -303,6 +460,7 @@ final class ThreadStore {
         switch event.type {
         case "thread.message-sent":
             applyMessageSent(event)
+            rebuildDerivedTimeline()
         case "thread.session-set":
             if let sessionDict = event.payload["session"] as? [String: Any],
                let data = try? JSONSerialization.data(withJSONObject: sessionDict),
@@ -343,6 +501,7 @@ final class ThreadStore {
             if let activityDict = event.payload["activity"] as? [String: Any],
                let activity = ThreadActivity.decode(from: activityDict) {
                 upsertActivity(activity)
+                rebuildDerivedTimeline()
                 recomputePending()
             }
         case "thread.proposed-plan-upserted":

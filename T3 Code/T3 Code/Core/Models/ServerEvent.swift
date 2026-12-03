@@ -91,11 +91,6 @@ struct ThreadEvent: @unchecked Sendable {
 
 extension ThreadStreamItem {
     nonisolated static func decode(from any: Any) throws -> ThreadStreamItem {
-        let data = try JSONSerialization.data(withJSONObject: any)
-        return try decode(from: data, raw: any)
-    }
-
-    nonisolated static func decode(from data: Data, raw any: Any) throws -> ThreadStreamItem {
         guard let dict = any as? [String: Any], let kind = dict["kind"] as? String else {
             throw DecodingError.dataCorrupted(.init(codingPath: [],
                 debugDescription: "Missing kind in thread stream item"))
@@ -124,5 +119,10 @@ extension ThreadStreamItem {
             throw DecodingError.dataCorrupted(.init(codingPath: [],
                 debugDescription: "Unknown thread stream item kind: \(kind)"))
         }
+    }
+
+    nonisolated static func decode(from data: Data, raw any: Any) throws -> ThreadStreamItem {
+        _ = data
+        return try decode(from: any)
     }
 }

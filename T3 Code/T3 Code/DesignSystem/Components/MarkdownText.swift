@@ -70,7 +70,7 @@ struct MarkdownText: View {
     }
 
     private var blocks: [Block] {
-        MarkdownBlockParser.parse(source)
+        MarkdownBlockCache.blocks(for: source)
     }
 
     @ViewBuilder
@@ -828,7 +828,36 @@ private struct QuoteBlockView: View {
     }
 }
 
-// MARK: - Block parser
+// MARK: - Block parser & Cache
+
+private final class MarkdownBlockBox: NSObject {
+    let blocks: [MarkdownText.Block]
+    init(_ blocks: [MarkdownText.Block]) {
+        self.blocks = blocks
+    }
+}
+
+private enum MarkdownBlockCache {
+    nonisolated(unsafe) private static let cache: NSCache<NSString, MarkdownBlockBox> = {
+        let c = NSCache<NSString, MarkdownBlockBox>()
+        c.countLimit = 240
+        return c
+    }()
+
+    static func blocks(for source: String) -> [MarkdownText.Block] {
+        // Skip caching huge transient strings (> 120 KB) to keep memory footprint tight
+        guard source.utf8.count <= 120_000 else {
+            return MarkdownBlockParser.parse(source)
+        }
+        let key = source as NSString
+        if let hit = cache.object(forKey: key) {
+            return hit.blocks
+        }
+        let parsed = MarkdownBlockParser.parse(source)
+        cache.setObject(MarkdownBlockBox(parsed), forKey: key)
+        return parsed
+    }
+}
 
 private enum MarkdownBlockParser {
     static func parse(_ source: String) -> [MarkdownText.Block] {

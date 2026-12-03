@@ -113,6 +113,7 @@ final class AppEnvironment {
             return
         }
         threadNavigationPath = []
+        ThreadDetailMemoryCache.shared.clear()
         activeProfileID = id
         UserDefaults.standard.set(id, forKey: activeProfileDefaultsKey)
         markProfileUsed(id)
@@ -144,6 +145,7 @@ final class AppEnvironment {
         connection = nil
         threadList = ThreadListStore()
         threadNavigationPath = []
+        ThreadDetailMemoryCache.shared.clear()
         serverConfig = nil
         serverConfigError = nil
         hostPressure = nil
@@ -173,6 +175,7 @@ final class AppEnvironment {
         client = nil
         connection = nil
         threadNavigationPath = []
+        ThreadDetailMemoryCache.shared.clear()
         if let activeProfileID {
             KeychainStore.delete(account: tokenAccount(for: activeProfileID))
             savedProfiles.removeAll { $0.id == activeProfileID }
@@ -237,10 +240,11 @@ final class AppEnvironment {
             if let activeProfileID {
                 markProfileUsed(activeProfileID)
             }
-            await refreshServerConfig()
-            await refreshHostResources()
+            // Subscribe to the thread list immediately instead of blocking behind config/resource RPCs.
             await threadList.start(client: cli)
-            configSubscription = try? await cli.subscribeServerConfigStream(
+            async let configRefresh: Void = refreshServerConfig()
+            async let hostRefresh: Void = refreshHostResources()
+            let sub = try? await cli.subscribeServerConfigStream(
                 onConfig: { cfg in
                     Task { @MainActor in
                         env.serverConfig = cfg
@@ -255,6 +259,8 @@ final class AppEnvironment {
                     }
                 }
             )
+            configSubscription = sub
+            _ = await (configRefresh, hostRefresh)
         }
     }
 

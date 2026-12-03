@@ -321,12 +321,31 @@ struct ThreadsListView: View {
         if !trimmedQuery.isEmpty {
             searchResultsList(query: trimmedQuery)
         } else if nonArchivedThreads.isEmpty && env.threadList.projects.isEmpty {
-            emptyState
+            if !env.threadList.hasReceivedSnapshot && env.connectionStatus != .offline {
+                threadListLoadingView
+            } else {
+                emptyState
+            }
         } else if groupingMode == .shelves {
             shelvesListView
         } else {
             projectsListView
         }
+    }
+
+    private var threadListLoadingView: some View {
+        VStack(spacing: T3Spacing.md) {
+            ProgressView()
+                .controlSize(.regular)
+                .tint(AppAccent.color(for: accentRaw))
+            Text("正在加载远程会话列表…")
+                .font(T3Typography.callout.weight(.medium))
+                .foregroundStyle(T3Color.textSecondary)
+            Text(env.activeServerDisplayName)
+                .font(T3Typography.caption)
+                .foregroundStyle(T3Color.textTertiary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var shelvesListView: some View {

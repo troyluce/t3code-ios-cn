@@ -59,6 +59,20 @@ struct LatestTurn: Codable, Hashable, Sendable {
     let completedAt: Date?
     let assistantMessageId: MessageID?
 
+    init(turnId: TurnID,
+         state: LatestTurnState,
+         requestedAt: Date,
+         startedAt: Date? = nil,
+         completedAt: Date? = nil,
+         assistantMessageId: MessageID? = nil) {
+        self.turnId = turnId
+        self.state = state
+        self.requestedAt = requestedAt
+        self.startedAt = startedAt
+        self.completedAt = completedAt
+        self.assistantMessageId = assistantMessageId
+    }
+
     private enum CodingKeys: String, CodingKey {
         case turnId, state, requestedAt, startedAt, completedAt, assistantMessageId
     }
@@ -97,6 +111,24 @@ struct OrchestrationSession: Codable, Hashable, Sendable {
     let activeTurnId: TurnID?
     let lastError: String?
     let updatedAt: Date
+
+    init(threadId: ThreadID,
+         status: SessionStatus,
+         providerName: String? = nil,
+         providerInstanceId: ProviderInstanceID? = nil,
+         runtimeMode: RuntimeMode = .fullAccess,
+         activeTurnId: TurnID? = nil,
+         lastError: String? = nil,
+         updatedAt: Date = Date()) {
+        self.threadId = threadId
+        self.status = status
+        self.providerName = providerName
+        self.providerInstanceId = providerInstanceId
+        self.runtimeMode = runtimeMode
+        self.activeTurnId = activeTurnId
+        self.lastError = lastError
+        self.updatedAt = updatedAt
+    }
 
     private enum CodingKeys: String, CodingKey {
         case threadId, status, providerName, providerInstanceId, runtimeMode, activeTurnId, lastError, updatedAt
@@ -269,18 +301,73 @@ struct ThreadDetail: Hashable, Sendable, Identifiable {
 }
 
 extension ThreadDetail {
+    /// Decodes a thread snapshot directly from in-memory `[String: Any]` dictionaries without
+    /// re-serializing multi-megabyte JSON buffers through `JSONSerialization` + `JSONDecoder`.
     nonisolated static func decode(from any: Any) throws -> ThreadDetail {
-        guard let dict = any as? [String: Any] else {
+        guard let dict = any as? [String: Any],
+              let idRaw = dict["id"] as? String,
+              let projectIdRaw = dict["projectId"] as? String,
+              let title = dict["title"] as? String,
+              let modelDict = dict["modelSelection"] as? [String: Any],
+              let modelSelection = ModelSelection.decode(from: modelDict) else {
             throw DecodingError.dataCorrupted(.init(codingPath: [],
-                debugDescription: "ThreadDetail expected an object"))
+                debugDescription: "ThreadDetail expected a valid thread object"))
         }
-        let excludedKeys: Set<String> = [
-            "proposedPlans", "activities", "queuedRuns", "subagents", "pendingSecretRequests"
-        ]
-        let baseDict = dict.filter { key, _ in !excludedKeys.contains(key) }
-        let baseData = try JSONSerialization.data(withJSONObject: baseDict)
-        let decoder = JSONDecoder()
-        let base = try decoder.decode(BaseThreadDetail.self, from: baseData)
+
+        let threadId = ThreadID(rawValue: idRaw)
+        let projectId = ProjectID(rawValue: projectIdRaw)
+        let runtimeMode = (dict["runtimeMode"] as? String).flatMap(RuntimeMode.init(rawValue:)) ?? .fullAccess
+        let interactionMode = (dict["interactionMode"] as? String).flatMap(ProviderInteractionMode.init(rawValue:)) ?? .default
+        let branch = dict["branch"] as? String
+        let worktreePath = dict["worktreePath"] as? String
+        let createdAt = (dict["createdAt"] as? String).flatMap(ISO8601Decoder.parse) ?? Date()
+        let updatedAt = (dict["updatedAt"] as? String).flatMap(ISO8601Decoder.parse) ?? createdAt
+        let archivedAt = (dict["archivedAt"] as? String).flatMap(ISO8601Decoder.parse)
+        let pinnedAt = (dict["pinnedAt"] as? String).flatMap(ISO8601Decoder.parse)
+        let settledAt = (dict["settledAt"] as? String).flatMap(ISO8601Decoder.parse)
+        let settledOverride = dict["settledOverride"] as? String
+        let snoozedUntil = dict["snoozedUntil"] as? String
+        let completedTurnCount = (dict["completedTurnCount"] as? Int) ?? 0
+
+        var latestTurn: LatestTurn?
+        if let lt = dict["latestTurn"] as? [String: Any],
+           let turnIdRaw = lt["turnId"] as? String,
+           let stateRaw = lt["state"] as? String,
+           let state = LatestTurnState(rawValue: stateRaw) {
+            latestTurn = LatestTurn(
+                turnId: TurnID(rawValue: turnIdRaw),
+                state: state,
+                requestedAt: (lt["requestedAt"] as? String).flatMap(ISO8601Decoder.parse) ?? updatedAt,
+                startedAt: (lt["startedAt"] as? String).flatMap(ISO8601Decoder.parse),
+                completedAt: (lt["completedAt"] as? String).flatMap(ISO8601Decoder.parse),
+                assistantMessageId: (lt["assistantMessageId"] as? String).map(MessageID.init(rawValue:))
+            )
+        }
+
+        var session: OrchestrationSession?
+        if let s = dict["session"] as? [String: Any],
+           let sThreadRaw = s["threadId"] as? String {
+            session = OrchestrationSession(
+                threadId: ThreadID(rawValue: sThreadRaw),
+                status: (s["status"] as? String).flatMap(SessionStatus.init(rawValue:)) ?? .ready,
+                providerName: s["providerName"] as? String,
+                providerInstanceId: (s["providerInstanceId"] as? String).map(ProviderInstanceID.init(rawValue:)),
+                runtimeMode: (s["runtimeMode"] as? String).flatMap(RuntimeMode.init(rawValue:)) ?? .fullAccess,
+                activeTurnId: (s["activeTurnId"] as? String).map(TurnID.init(rawValue:)),
+                lastError: s["lastError"] as? String,
+                updatedAt: (s["updatedAt"] as? String).flatMap(ISO8601Decoder.parse) ?? updatedAt
+            )
+        }
+
+        let rawMessages = dict["messages"] as? [[String: Any]] ?? []
+        var messages: [Message] = []
+        messages.reserveCapacity(rawMessages.count)
+        for m in rawMessages {
+            if let msg = Message(dictionary: m) {
+                messages.append(msg)
+            }
+        }
+        messages.sort { $0.createdAt < $1.createdAt }
 
         let proposedPlans: [ProposedPlan] = (dict["proposedPlans"] as? [[String: Any]] ?? [])
             .compactMap { ProposedPlan.decode(from: $0) }
@@ -338,7 +425,7 @@ extension ThreadDetail {
             let created = (raw["createdAt"] as? String).flatMap(ISO8601Decoder.parse) ?? Date()
             return PendingSecretRequest(
                 turnItemId: turnItemId,
-                threadId: base.id,
+                threadId: threadId,
                 label: label,
                 reason: reason,
                 urlString: urlString,
@@ -350,82 +437,31 @@ extension ThreadDetail {
         }
 
         return ThreadDetail(
-            id: base.id,
-            projectId: base.projectId,
-            title: base.title,
-            modelSelection: base.modelSelection,
-            runtimeMode: base.runtimeMode,
-            interactionMode: base.interactionMode,
-            branch: base.branch,
-            worktreePath: base.worktreePath,
-            latestTurn: base.latestTurn,
-            createdAt: base.createdAt,
-            updatedAt: base.updatedAt,
-            archivedAt: base.archivedAt,
-            pinnedAt: base.pinnedAt,
-            settledAt: base.settledAt,
-            settledOverride: base.settledOverride,
-            snoozedUntil: base.snoozedUntil,
-            messages: base.messages.sorted { $0.createdAt < $1.createdAt },
-            session: base.session,
+            id: threadId,
+            projectId: projectId,
+            title: title,
+            modelSelection: modelSelection,
+            runtimeMode: runtimeMode,
+            interactionMode: interactionMode,
+            branch: branch,
+            worktreePath: worktreePath,
+            latestTurn: latestTurn,
+            createdAt: createdAt,
+            updatedAt: updatedAt,
+            archivedAt: archivedAt,
+            pinnedAt: pinnedAt,
+            settledAt: settledAt,
+            settledOverride: settledOverride,
+            snoozedUntil: snoozedUntil,
+            messages: messages,
+            session: session,
             proposedPlans: proposedPlans,
             activities: activities,
             queuedRuns: queuedRuns,
             subagents: subagents,
             pendingSecretRequests: secretRequests,
-            completedTurnCount: base.completedTurnCount
+            completedTurnCount: completedTurnCount
         )
-    }
-}
-
-private struct BaseThreadDetail: Decodable {
-    let id: ThreadID
-    let projectId: ProjectID
-    let title: String
-    let modelSelection: ModelSelection
-    let runtimeMode: RuntimeMode
-    let interactionMode: ProviderInteractionMode
-    let branch: String?
-    let worktreePath: String?
-    let latestTurn: LatestTurn?
-    let createdAt: Date
-    let updatedAt: Date
-    let archivedAt: Date?
-    let pinnedAt: Date?
-    let settledAt: Date?
-    let settledOverride: String?
-    let snoozedUntil: String?
-    let messages: [Message]
-    let session: OrchestrationSession?
-    let completedTurnCount: Int
-
-    private enum CodingKeys: String, CodingKey {
-        case id, projectId, title, modelSelection, runtimeMode, interactionMode, branch,
-             worktreePath, latestTurn, createdAt, updatedAt, archivedAt, pinnedAt,
-             settledAt, settledOverride, snoozedUntil, messages, session, completedTurnCount
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(ThreadID.self, forKey: .id)
-        projectId = try c.decode(ProjectID.self, forKey: .projectId)
-        title = try c.decode(String.self, forKey: .title)
-        modelSelection = try c.decode(ModelSelection.self, forKey: .modelSelection)
-        runtimeMode = (try? c.decode(RuntimeMode.self, forKey: .runtimeMode)) ?? .fullAccess
-        interactionMode = (try? c.decode(ProviderInteractionMode.self, forKey: .interactionMode)) ?? .default
-        branch = try c.decodeIfPresent(String.self, forKey: .branch)
-        worktreePath = try c.decodeIfPresent(String.self, forKey: .worktreePath)
-        latestTurn = try c.decodeIfPresent(LatestTurn.self, forKey: .latestTurn)
-        createdAt = try ISO8601Decoder.decodeDate(c, key: .createdAt)
-        updatedAt = try ISO8601Decoder.decodeDate(c, key: .updatedAt)
-        archivedAt = (try c.decodeIfPresent(String.self, forKey: .archivedAt)).flatMap(ISO8601Decoder.parse)
-        pinnedAt = (try? c.decodeIfPresent(String.self, forKey: .pinnedAt)).flatMap(ISO8601Decoder.parse)
-        settledAt = (try? c.decodeIfPresent(String.self, forKey: .settledAt)).flatMap(ISO8601Decoder.parse)
-        settledOverride = try? c.decodeIfPresent(String.self, forKey: .settledOverride)
-        snoozedUntil = try? c.decodeIfPresent(String.self, forKey: .snoozedUntil)
-        messages = (try? c.decode([Message].self, forKey: .messages)) ?? []
-        session = try c.decodeIfPresent(OrchestrationSession.self, forKey: .session)
-        completedTurnCount = (try? c.decode(Int.self, forKey: .completedTurnCount)) ?? 0
     }
 }
 

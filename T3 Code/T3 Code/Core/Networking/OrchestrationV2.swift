@@ -12,6 +12,76 @@ final class OrchestrationV2 {
     private var shells: [String: [String: Any]] = [:]
     private var projects: [String: [String: Any]] = [:]
 
+    /// Coalesces a burst of thread stream items arriving in a single WebSocket chunk
+    /// so `normalizeProjection` only runs once per chunk instead of once per delta.
+    func streamChunk(_ values: [Any], method: String, input: Any) throws -> [Any] {
+        guard method == "orchestration.subscribeThread",
+              values.count > 1,
+              let threadId = (input as? [String: Any])?["threadId"] as? String else {
+            var out: [Any] = []
+            out.reserveCapacity(values.count)
+            for v in values {
+                if let adapted = try streamItem(v, method: method, input: input) {
+                    out.append(adapted)
+                }
+            }
+            return out
+        }
+
+        var latestSequence: Int?
+        for v in values {
+            if let seq = ingestThreadStreamItem(v, threadId: threadId) {
+                latestSequence = seq
+            }
+        }
+        guard let seq = latestSequence, let projection = projections[threadId] else {
+            return []
+        }
+        return [["kind": "snapshot", "snapshot": ["snapshotSequence": seq, "thread": normalizeProjection(projection)]]]
+    }
+
+    private func ingestThreadStreamItem(_ value: Any, threadId: String) -> Int? {
+        guard let item = value as? [String: Any], let kind = item["kind"] as? String else { return nil }
+        if kind == "synchronized" || kind == "unknown-event" { return nil }
+        let sequence = item["snapshotSequence"] as? Int ?? item["sequence"] as? Int ?? 0
+        if kind == "snapshot", let projection = item["projection"] as? [String: Any] {
+            projections[threadId] = projection
+            return sequence
+        }
+        if kind == "event", let event = item["event"] as? [String: Any],
+           let type = event["type"] as? String, let payload = event["payload"] as? [String: Any],
+           var projection = projections[threadId] {
+            applyEventToProjection(&projection, type: type, payload: payload, occurredAt: event["occurredAt"])
+            projections[threadId] = projection
+            return sequence
+        }
+        return nil
+    }
+
+    private func applyEventToProjection(_ projection: inout [String: Any],
+                                        type: String,
+                                        payload: [String: Any],
+                                        occurredAt: Any?) {
+        if type.hasPrefix("thread."), payload["modelSelection"] != nil {
+            projection["thread"] = payload
+        } else {
+            let collections = ["run": "runs", "run-attempt": "attempts", "node": "nodes", "subagent": "subagents",
+                               "provider-session": "providerSessions", "provider-thread": "providerThreads",
+                               "provider-turn": "providerTurns", "runtime-request": "runtimeRequests",
+                               "message": "messages", "turn-item": "turnItems", "plan": "plans"]
+            if type == "provider-session.detached", let id = payload["providerSessionId"] as? String {
+                projection["providerSessions"] = records(projection, "providerSessions").filter { $0["id"] as? String != id }
+            } else if let prefix = type.split(separator: ".").first.map(String.init),
+                      let collection = collections[prefix], let id = payload["id"] as? String {
+                var values = records(projection, collection)
+                if let index = values.firstIndex(where: { $0["id"] as? String == id }) { values[index] = payload }
+                else { values.append(payload) }
+                projection[collection] = values
+            }
+        }
+        projection["updatedAt"] = occurredAt ?? projection["updatedAt"]
+    }
+
     func streamItem(_ value: Any, method: String, input: Any) throws -> Any? {
         guard var item = value as? [String: Any], let kind = item["kind"] as? String else { return value }
         if kind == "synchronized" || kind == "unknown-event" { return nil }
@@ -234,10 +304,11 @@ final class OrchestrationV2 {
         thread["completedTurnCount"] = runs.filter { ($0["status"] as? String) == "completed" }.count
 
         var messages = records(projection, "messages")
+        var existingMessageIds = Set(messages.compactMap { $0["id"] as? String })
         let inheritedItems = records(projection, "visibleTurnItems").compactMap { $0["item"] as? [String: Any] }
         for item in inheritedItems {
             guard let type = item["type"] as? String, ["user_message", "assistant_message"].contains(type),
-                  let id = item["messageId"] as? String, !messages.contains(where: { $0["id"] as? String == id }) else { continue }
+                  let id = item["messageId"] as? String, existingMessageIds.insert(id).inserted else { continue }
             messages.append([
                 "id": id,
                 "role": type == "user_message" ? "user" : "assistant",
@@ -303,7 +374,16 @@ final class OrchestrationV2 {
         }
 
         var items = records(projection, "turnItems")
-        for item in inheritedItems where !items.contains(where: { $0["id"] as? String == item["id"] as? String }) { items.append(item) }
+        var existingItemIds = Set(items.compactMap { $0["id"] as? String })
+        for item in inheritedItems {
+            if let id = item["id"] as? String {
+                if existingItemIds.insert(id).inserted {
+                    items.append(item)
+                }
+            } else {
+                items.append(item)
+            }
+        }
 
         // Pending secret requests (#44810)
         let pendingSecrets: [[String: Any]] = items.compactMap { item in

@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 enum ProviderOptionValue: Codable, Hashable, Sendable {
@@ -90,5 +91,48 @@ struct ModelSelection: Codable, Hashable, Sendable {
             out["options"] = options.map(\.encoded)
         }
         return out
+    }
+
+    nonisolated static func decode(from dict: [String: Any]) -> ModelSelection? {
+        guard let instRaw = (dict["instanceId"] as? String) ?? (dict["provider"] as? String),
+              let model = dict["model"] as? String else {
+            return nil
+        }
+        var parsedOptions: [ProviderOptionSelection]?
+        if let arr = dict["options"] as? [[String: Any]] {
+            let items: [ProviderOptionSelection] = arr.compactMap { entry in
+                guard let id = entry["id"] as? String,
+                      let val = parseOptionValue(entry["value"]) else { return nil }
+                return ProviderOptionSelection(id: id, value: val)
+            }
+            parsedOptions = items
+        } else if let obj = dict["options"] as? [String: Any] {
+            let items: [ProviderOptionSelection] = obj.compactMap { key, rawVal in
+                guard let val = parseOptionValue(rawVal) else { return nil }
+                return ProviderOptionSelection(id: key, value: val)
+            }.sorted { $0.id < $1.id }
+            parsedOptions = items
+        }
+        return ModelSelection(
+            instanceId: ProviderInstanceID(rawValue: instRaw),
+            model: model,
+            options: parsedOptions
+        )
+    }
+
+    private nonisolated static func parseOptionValue(_ raw: Any?) -> ProviderOptionValue? {
+        switch raw {
+        case let b as Bool:
+            return .bool(b)
+        case let n as NSNumber:
+            if CFGetTypeID(n) == CFBooleanGetTypeID() {
+                return .bool(n.boolValue)
+            }
+            return .string(n.stringValue)
+        case let s as String:
+            return .string(s)
+        default:
+            return nil
+        }
     }
 }

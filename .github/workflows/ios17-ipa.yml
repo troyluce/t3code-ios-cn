@@ -80,7 +80,7 @@ jobs:
           assert info['MinimumOSVersion'] == '17.0', info.get('MinimumOSVersion')
           assert info['CFBundleIdentifier'] == 'com.belweave.T3-Code', info.get('CFBundleIdentifier')
           assert info['CFBundleShortVersionString'] == '2.4.0', info.get('CFBundleShortVersionString')
-          assert info['CFBundleVersion'] == '8', info.get('CFBundleVersion')
+          assert info['CFBundleVersion'] == '9', info.get('CFBundleVersion')
           assert info['CFBundleDevelopmentRegion'] == 'zh-Hans', info.get('CFBundleDevelopmentRegion')
           assert info['CFBundleLocalizations'] == ['zh-Hans'], info.get('CFBundleLocalizations')
           assert info['CFBundleDisplayName'] == 'T3 Code 中文', info.get('CFBundleDisplayName')

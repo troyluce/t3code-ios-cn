@@ -56,6 +56,7 @@ struct UndoableThreadAction: Identifiable, Equatable {
 final class ThreadListStore {
     var projects: [ProjectShell] = []
     var threads: [ThreadShell] = []
+    var hasReceivedSnapshot: Bool = false
     var lastError: String?
     var searchResults: [ThreadSearchHit] = []
     var isSearching: Bool = false
@@ -81,6 +82,7 @@ final class ThreadListStore {
     private func handle(item: ShellStreamItem) {
         switch item {
         case .snapshot(let snap):
+            hasReceivedSnapshot = true
             projects = snap.projects
             threads = snap.threads.sorted(by: Self.recencyOrder)
         case .projectUpserted(_, let project):

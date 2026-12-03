@@ -110,18 +110,19 @@ actor T3Client {
             subscriptionTemplates.removeValue(forKey: requestId)
         case let .chunk(requestId, values):
             if let listener = streamSubscribers[requestId] {
-                for v in values {
-                    do {
-                        if protocolVersion >= 2, let template = subscriptionTemplates[requestId] {
-                            if let adapted = try version2.streamItem(v, method: template.method, input: template.payload) {
-                                listener(adapted)
-                            }
-                        } else {
+                do {
+                    if protocolVersion >= 2, let template = subscriptionTemplates[requestId] {
+                        let adaptedItems = try version2.streamChunk(values, method: template.method, input: template.payload)
+                        for adapted in adaptedItems {
+                            listener(adapted)
+                        }
+                    } else {
+                        for v in values {
                             listener(v)
                         }
-                    } catch {
-                        await update(status: .error(ChineseLocalization.errorDescription(error)))
                     }
+                } catch {
+                    await update(status: .error(ChineseLocalization.errorDescription(error)))
                 }
                 try? await connection.send([.ack(requestId: requestId)])
             }
