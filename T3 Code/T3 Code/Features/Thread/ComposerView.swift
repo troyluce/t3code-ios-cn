@@ -1,5 +1,5 @@
+import CoreGraphics
 import Foundation
-import PhotosUI
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -10,12 +10,13 @@ struct ComposerView: View {
     var workspaceCwd: String? = nil
 
     @State private var draft: String = ""
-    @State private var pickerItems: [PhotosPickerItem] = []
     @State private var attachments: [LocalAttachment] = []
     @State private var fileAttachments: [UploadLocalFile] = []
     @State private var workspaceChips: [WorkspaceContextChip] = []
     @State private var freshContextNextSend: Bool = false
     @State private var annotatingAttachment: LocalAttachment?
+    @State private var showPhotoPickerSheet = false
+    @State private var showCameraSheet = false
     @State private var showFileImporter = false
     @State private var showWorkspacePicker = false
     @State private var showModelPicker = false
@@ -63,11 +64,19 @@ struct ComposerView: View {
         .padding(.top, T3Spacing.xs)
         .padding(.bottom, T3Spacing.sm)
         .background(T3Color.surfaceGrouped)
-        .onChange(of: pickerItems) { _, items in
-            Task { await loadAttachments(items) }
-        }
         .onDisappear {
             dictation.stop()
+        }
+        .sheet(isPresented: $showPhotoPickerSheet) {
+            T3PhotoPickerSheet(maxSelectionCount: max(1, maxAttachments - attachments.count)) { picked in
+                appendPickedAttachments(picked)
+            }
+        }
+        .fullScreenCover(isPresented: $showCameraSheet) {
+            T3CameraCaptureSheet { captured in
+                appendPickedAttachments([captured])
+            }
+            .ignoresSafeArea()
         }
         .fileImporter(
             isPresented: $showFileImporter,
@@ -205,6 +214,21 @@ struct ComposerView: View {
         HStack(spacing: T3Spacing.xs + 2) {
             plusAttachmentMenu
 
+            Button {
+                focused = false
+                showPhotoPickerSheet = true
+            } label: {
+                Image(systemName: "photo")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(T3Color.textPrimary)
+                    .frame(width: 32, height: 32)
+                    .background(T3Color.surfaceMuted)
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(attachments.count >= maxAttachments)
+            .accessibilityLabel("选择相册照片")
+
             modelChip
 
             if let mode = store.detail?.interactionMode, mode == .plan {
@@ -235,21 +259,50 @@ struct ComposerView: View {
 
     private var plusAttachmentMenu: some View {
         Menu {
-            PhotosPicker(selection: $pickerItems,
-                         maxSelectionCount: maxAttachments,
-                         matching: .images) {
+            Button {
+                focused = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    showPhotoPickerSheet = true
+                }
+            } label: {
                 Label("从相册选择照片（支持涂鸦）", systemImage: "photo.on.rectangle")
+            }
+            .disabled(attachments.count >= maxAttachments)
+
+            if T3CameraCaptureSheet.isCameraAvailable {
+                Button {
+                    focused = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                        showCameraSheet = true
+                    }
+                } label: {
+                    Label("相机拍照", systemImage: "camera")
+                }
+                .disabled(attachments.count >= maxAttachments)
+            }
+
+            if UIPasteboard.general.hasImages {
+                Button {
+                    pasteClipboardImages()
+                } label: {
+                    Label("粘贴剪贴板图片", systemImage: "doc.on.clipboard")
+                }
+                .disabled(attachments.count >= maxAttachments)
             }
 
             Button {
-                showFileImporter = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    showFileImporter = true
+                }
             } label: {
                 Label("选择本地文件", systemImage: "doc.badge.plus")
             }
 
             if workspaceCwd != nil {
                 Button {
-                    showWorkspacePicker = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                        showWorkspacePicker = true
+                    }
                 } label: {
                     Label("附加工作区文件或文件夹", systemImage: "folder.badge.plus")
                 }
@@ -518,7 +571,6 @@ struct ComposerView: View {
         attachments = []
         fileAttachments = []
         workspaceChips = []
-        pickerItems = []
         freshContextNextSend = false
 
         Task {
@@ -534,19 +586,19 @@ struct ComposerView: View {
         }
     }
 
-    private func loadAttachments(_ items: [PhotosPickerItem]) async {
-        var loaded: [LocalAttachment] = []
-        for item in items {
-            guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
-            let suggestedMIME = item.supportedContentTypes.first?.preferredMIMEType
-            guard let normalized = LocalAttachment.makeNormalized(from: data, suggestedMIME: suggestedMIME) else {
-                continue
-            }
-            loaded.append(normalized)
-            if loaded.count >= maxAttachments { break }
+    private func appendPickedAttachments(_ picked: [LocalAttachment]) {
+        for item in picked where attachments.count < maxAttachments {
+            attachments.append(item)
         }
-        await MainActor.run {
-            attachments = loaded
+    }
+
+    private func pasteClipboardImages() {
+        for img in UIPasteboard.general.images ?? [] {
+            guard attachments.count < maxAttachments else { break }
+            if let jpeg = img.jpegData(compressionQuality: 0.86),
+               let normalized = LocalAttachment.makeNormalized(from: jpeg, suggestedMIME: "image/jpeg") {
+                attachments.append(normalized)
+            }
         }
     }
 

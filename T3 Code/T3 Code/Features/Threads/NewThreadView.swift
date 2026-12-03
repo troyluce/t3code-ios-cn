@@ -1,5 +1,4 @@
 import Foundation
-import PhotosUI
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -19,11 +18,12 @@ struct NewThreadView: View {
     @State private var isCreating = false
     @State private var errorMessage: String?
 
-    @State private var pickerItems: [PhotosPickerItem] = []
     @State private var attachments: [LocalAttachment] = []
     @State private var fileAttachments: [UploadLocalFile] = []
     @State private var workspaceChips: [WorkspaceContextChip] = []
     @State private var annotatingAttachment: LocalAttachment?
+    @State private var showPhotoPickerSheet = false
+    @State private var showCameraSheet = false
     @State private var showFileImporter = false
     @State private var showWorkspacePicker = false
     @State private var showModelPicker = false
@@ -80,11 +80,23 @@ struct NewThreadView: View {
                 Task { await refreshBranches() }
             }
             .onChange(of: env.serverConfig?.providers) { _, _ in applyInitialSelections() }
-            .onChange(of: pickerItems) { _, items in
-                Task { await loadAttachments(items) }
-            }
             .onDisappear {
                 dictation.stop()
+            }
+            .sheet(isPresented: $showPhotoPickerSheet) {
+                T3PhotoPickerSheet(maxSelectionCount: max(1, maxAttachments - attachments.count)) { picked in
+                    for item in picked where attachments.count < maxAttachments {
+                        attachments.append(item)
+                    }
+                }
+            }
+            .fullScreenCover(isPresented: $showCameraSheet) {
+                T3CameraCaptureSheet { captured in
+                    if attachments.count < maxAttachments {
+                        attachments.append(captured)
+                    }
+                }
+                .ignoresSafeArea()
             }
             .fileImporter(
                 isPresented: $showFileImporter,
@@ -355,12 +367,28 @@ struct NewThreadView: View {
                     }
 
                     HStack(spacing: T3Spacing.md) {
-                        PhotosPicker(selection: $pickerItems,
-                                     maxSelectionCount: maxAttachments,
-                                     matching: .images) {
+                        Button {
+                            promptFocused = false
+                            showPhotoPickerSheet = true
+                        } label: {
                             Label("相册", systemImage: "photo")
                                 .font(T3Typography.footnote)
                                 .foregroundStyle(T3Color.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(attachments.count >= maxAttachments)
+
+                        if T3CameraCaptureSheet.isCameraAvailable {
+                            Button {
+                                promptFocused = false
+                                showCameraSheet = true
+                            } label: {
+                                Label("拍照", systemImage: "camera")
+                                    .font(T3Typography.footnote)
+                                    .foregroundStyle(T3Color.textSecondary)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(attachments.count >= maxAttachments)
                         }
 
                         Button {
@@ -560,22 +588,6 @@ struct NewThreadView: View {
         }
     }
 
-    private func loadAttachments(_ items: [PhotosPickerItem]) async {
-        var loaded: [LocalAttachment] = []
-        for item in items {
-            guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
-            let suggestedMIME = item.supportedContentTypes.first?.preferredMIMEType
-            guard let normalized = LocalAttachment.makeNormalized(from: data, suggestedMIME: suggestedMIME) else {
-                continue
-            }
-            loaded.append(normalized)
-            if loaded.count >= maxAttachments { break }
-        }
-        await MainActor.run {
-            attachments = loaded
-        }
-    }
-
     private func handleImportedFiles(_ result: Result<[URL], Error>) {
         guard case .success(let urls) = result else { return }
         for url in urls {
@@ -621,7 +633,6 @@ struct NewThreadView: View {
                 attachments = []
                 fileAttachments = []
                 workspaceChips = []
-                pickerItems = []
                 dismiss()
                 Task {
                     try? await Task.sleep(nanoseconds: 350_000_000)
